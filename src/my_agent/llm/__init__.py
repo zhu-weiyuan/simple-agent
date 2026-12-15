@@ -165,8 +165,11 @@ def _merge_reasoning(data: Dict[str, Any]) -> Dict[str, Any]:
     for choice in data.get("choices") or []:
         message = choice.get("message") or {}
         message.pop("reasoning_content", None)
+        # 商汤等网关把思维链放在 message.reasoning（非 reasoning_content），一并丢弃
+        message.pop("reasoning", None)
         delta = choice.get("delta") or {}
         delta.pop("reasoning_content", None)
+        delta.pop("reasoning", None)
     return data
 
 
