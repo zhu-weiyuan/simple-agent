@@ -1568,7 +1568,6 @@ class AgentLoop:
                     args = tc.get("arguments", {})
                     if isinstance(args, str):
                         try:
-                            import json
                             args = json.loads(args)
                         except Exception:
                             args = {}
