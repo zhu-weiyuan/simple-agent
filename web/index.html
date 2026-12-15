@@ -357,6 +357,105 @@
     40% { transform: scale(1.2); opacity: 1; }
   }
 
+  /* ── Thinking Indicator (AI processing) ── */
+  .thinking-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-dim);
+    font-size: 13px;
+  }
+  .thinking-indicator .thinking-spinner {
+    width: 16px;
+    height: 16px;
+    border: 2px solid var(--border);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  .thinking-indicator .thinking-dots span {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    background: var(--accent);
+    border-radius: 50%;
+    animation: thinkingDots 1.4s infinite;
+    opacity: 0.4;
+    margin: 0 2px;
+  }
+  .thinking-indicator .thinking-dots span:nth-child(2) { animation-delay: 0.2s; }
+  .thinking-indicator .thinking-dots span:nth-child(3) { animation-delay: 0.4s; }
+  @keyframes thinkingDots {
+    0%, 80%, 100% { transform: scale(0.8); opacity: 0.3; }
+    40% { transform: scale(1.2); opacity: 1; }
+  }
+
+  /* ── Tool Calling Indicator (Simple Bubble) ── */
+  .tool-calling-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    background: var(--amber-bg, rgba(251, 191, 36, 0.12));
+    border: 1px solid var(--amber, #fbbf24);
+    border-radius: 20px;
+    margin: 4px 0;
+    animation: slideIn 0.2s ease-out;
+    font-size: 13px;
+  }
+  .tool-calling-indicator .tool-spinner {
+    width: 14px;
+    height: 14px;
+    border: 2px solid transparent;
+    border-top-color: var(--amber, #fbbf24);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+    flex-shrink: 0;
+  }
+  .tool-calling-indicator .tool-name {
+    font-weight: 600;
+    color: var(--amber, #fbbf24);
+    font-size: 13px;
+  }
+  @keyframes slideIn {
+    from { opacity: 0; transform: translateY(-8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+
+  /* ── Run trace drawer (thinking + tools, separate from final answer) ── */
+  .run-trace {
+    margin: 0 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+  .run-trace-toggle {
+    width: 100%; border: 0; background: transparent; color: var(--text-dim);
+    cursor: pointer; padding: 8px 10px; text-align: left; font-size: 12px;
+    display: flex; align-items: center; gap: 7px;
+  }
+  .run-trace-toggle:hover { color: var(--accent-light); background: var(--accent-glow); }
+  .run-trace-chevron { display: inline-block; transition: transform var(--transition); }
+  .run-trace:not(.collapsed) .run-trace-chevron { transform: rotate(90deg); }
+  .run-trace-body { padding: 0 10px 8px; border-top: 1px solid var(--border); }
+  .run-trace.collapsed .run-trace-body { display: none; }
+  .trace-step { padding: 7px 0; border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    font-size: 12px; color: var(--text-muted); white-space: pre-wrap; word-break: break-word; }
+  .trace-step:last-child { border-bottom: 0; }
+  .trace-step.thinking { color: var(--text-dim); }
+  .trace-step.tool { color: var(--amber); }
+  .trace-step.result { color: var(--green); }
+  .trace-step.error { color: var(--red); }
+  .trace-step-label { font-weight: 600; }
+  .trace-step-detail { display: block; margin-top: 3px; color: var(--text-muted); font-family: 'JetBrains Mono', 'Cascadia Code', monospace; font-size: 11px; }
+  .formal-answer { min-height: 0; }
+
   /* ── Retry Button ───────────────────────── */
   .retry-btn {
     background: var(--surface-2);
@@ -1037,8 +1136,31 @@ const sendBtn = document.getElementById('send-btn');
 const spinner = document.getElementById('spinner');
 const welcome = document.getElementById('welcome');
 const MAX_MESSAGE_LENGTH = 4000;
-let loading = false;
 let firstMessage = true;
+// 请求按会话隔离：同一会话串行，不同会话可以并行。
+const activeRequests = new Map();
+let draftSessionKey = createDraftSessionKey();
+
+function createDraftSessionKey() {
+  if (globalThis.crypto?.randomUUID) return 'draft-' + crypto.randomUUID();
+  return 'draft-' + Date.now() + '-' + Math.random().toString(16).slice(2);
+}
+
+function currentRequestKey() {
+  return currentSessionId || draftSessionKey;
+}
+
+function requestIsVisible(requestKey, requestSessionId) {
+  return requestSessionId
+    ? currentSessionId === requestSessionId
+    : !currentSessionId && draftSessionKey === requestKey;
+}
+
+function updateSendAvailability() {
+  const busy = activeRequests.has(currentRequestKey());
+  sendBtn.disabled = busy;
+  spinner.classList.toggle('active', busy);
+}
 
 // ═══════════════════════════════════════════════
 //  Auth + Session persistence
@@ -1080,6 +1202,7 @@ function setSessionId(sid) {
   if (!sid) return;
   currentSessionId = sid;
   localStorage.setItem(SID_KEY, sid);
+  updateSendAvailability();
 }
 
 // ── Login gate ──────────────────────────────────
@@ -1228,12 +1351,18 @@ function clearChatArea() {
 // 打开某会话: 拉消息并渲染
 async function openSession(sid) {
   if (!sid) return;
+  // 先切换当前会话，避免加载历史期间新消息误发到旧会话。
+  currentSessionId = sid;
+  draftSessionKey = null;
+  localStorage.setItem(SID_KEY, sid);
+  updateSendAvailability();
   toggleSidebar(false);
   clearChatArea();
   welcome.style.display = 'none';
   try {
     const resp = await apiFetch('/api/session/' + encodeURIComponent(sid));
     if (!resp.ok) {
+      const errText = await resp.text();
       addMsg('system', `⚠️ 无法加载会话 (${resp.status})`);
       return;
     }
@@ -1246,7 +1375,9 @@ async function openSession(sid) {
       firstMessage = true;
     } else {
       firstMessage = false;
-      msgs.forEach(m => addMsg(m.role === 'assistant' ? 'assistant' : 'user', m.content, true));
+      msgs.forEach((m, idx) => {
+        addMsg(m.role === 'assistant' ? 'assistant' : 'user', m.content, true);
+      });
     }
     renderSessionList();
   } catch(e) {
@@ -1257,7 +1388,9 @@ async function openSession(sid) {
 // 新对话: 清空当前 session_id, 等后端返回新 id
 function newChat(silent) {
   currentSessionId = null;
+  draftSessionKey = createDraftSessionKey();
   localStorage.removeItem(SID_KEY);
+  updateSendAvailability();
   clearChatArea();
   const w = welcome.cloneNode(true); w.id = 'welcome';
   chat.appendChild(w); w.style.display = 'flex';
@@ -1495,7 +1628,7 @@ function addError(text, originalMessage) {
 function addTyping() {
   const row = document.createElement('div');
   row.className = 'msg-row assistant';
-  row.id = 'typing-indicator';
+  row.dataset.transient = 'typing';
 
   const div = document.createElement('div');
   div.className = 'msg';
@@ -1503,11 +1636,70 @@ function addTyping() {
   row.appendChild(div);
   chat.appendChild(row);
   chat.scrollTop = chat.scrollHeight;
+  return row;
 }
 
-function removeTyping() {
-  const el = document.getElementById('typing-indicator');
-  if (el) el.remove();
+function removeTyping(row) {
+  if (row?.isConnected) row.remove();
+}
+
+// ── Status Indicators (Thinking / Tool Calling) ───────
+function createRunTrace() {
+  const root = document.createElement('div');
+  root.className = 'run-trace';
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'run-trace-toggle';
+  const chevron = document.createElement('span');
+  chevron.className = 'run-trace-chevron';
+  chevron.textContent = '▶';
+  const summary = document.createElement('span');
+  summary.textContent = '思考过程 · 工具调用 0 次';
+  toggle.append(chevron, summary);
+  const body = document.createElement('div');
+  body.className = 'run-trace-body';
+  toggle.onclick = () => root.classList.toggle('collapsed');
+  root.append(toggle, body);
+  // The caller inserts the drawer after the formal answer so transient
+  // progress never visually replaces the assistant's final response.
+  const trace = { root, body, summary, steps: 0, tools: 0, activeTool: null };
+  trace.update = () => { summary.textContent = `思考过程 · 工具调用 ${trace.tools} 次 · ${trace.steps} 个步骤`; };
+  trace.add = (kind, label, detail = '') => {
+    const step = document.createElement('div');
+    step.className = `trace-step ${kind}`;
+    const labelEl = document.createElement('span');
+    labelEl.className = 'trace-step-label';
+    labelEl.textContent = label;
+    step.appendChild(labelEl);
+    if (detail) {
+      const detailEl = document.createElement('span');
+      detailEl.className = 'trace-step-detail';
+      detailEl.textContent = detail;
+      step.appendChild(detailEl);
+    }
+    body.appendChild(step);
+    trace.steps += 1;
+    trace.update();
+    return step;
+  };
+  trace.finish = () => {
+    root.classList.add('collapsed');
+    trace.update();
+  };
+  return trace;
+}
+
+function compactTraceDetail(value, limit = 260) {
+  if (value == null) return '';
+  let text = typeof value === 'string' ? value : JSON.stringify(value);
+  if (text.length > limit) text = text.slice(0, limit) + '…';
+  return text;
+}
+
+function escapeHtml(text) {
+  const div = document.createElement('div');
+  div.textContent = text;
+  return div.innerHTML;
 }
 
 function clearChat() {
@@ -1526,58 +1718,99 @@ function sendQuick(text) {
 
 async function sendMessage(forceText) {
   const text = forceText || input.value.trim();
-  if (!text || loading) return;
+  const requestSessionId = currentSessionId;
+  const requestKey = requestSessionId || draftSessionKey;
+  if (!text || activeRequests.has(requestKey)) return;
   if (text.length > MAX_MESSAGE_LENGTH) {
     addError(`消息长度不能超过 ${MAX_MESSAGE_LENGTH} 个字符`);
     input.focus();
     return;
   }
 
+  activeRequests.set(requestKey, { sessionId: requestSessionId, startedAt: Date.now() });
+  updateSendAvailability();
   addMsg('user', text);
   input.value = '';
   document.getElementById('char-count').textContent = '0/4000';
-  loading = true;
-  sendBtn.disabled = true;
-  spinner.classList.add('active');
-  addTyping();
+  // 先创建属于本次请求的占位节点。切换会话后该节点会脱离当前 DOM，
+  // 但后续流式结果仍只会更新它，不会写入另一个会话。
+  const assistantMsg = addMsg('assistant', '', true);
+  assistantMsg.textContent = '';
+  const runTrace = createRunTrace();
+  runTrace.add('thinking', '思考中…');
+  const formalAnswer = document.createElement('div');
+  formalAnswer.className = 'formal-answer';
+  // Keep the official answer first; the Codex/DSH-style trace is a separate
+  // collapsible drawer below it and is never mixed into the answer text.
+  assistantMsg.appendChild(formalAnswer);
+  assistantMsg.appendChild(runTrace.root);
+  let fullText = '';
+  let returnedSid = null;
+  let requestFinished = false;
 
   // Auto-analyze intent + emotion
   analyzeIntent(text).catch(() => {});
   analyzeEmotion(text).catch(() => {});
 
+  // Defined outside the try block so the finally clause can always clear timers,
+  // including failures that happen before the fetch response is received.
+  let clearAllTimeouts = () => {};
+  let abortReason = 'total';
+
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 60000);
+    // The timeout covers both response headers and the complete SSE lifecycle.
+    // A separate idle timer catches a server that sent content but never closes
+    // the stream, which would otherwise leave this session locked forever.
+    // Increased to 3600s (1 hour) for slow local models.
+    const requestTimeoutMs = 3600000;
+    const streamIdleTimeoutMs = 3600000;
+    let idleTimeoutId = null;
+    const timeoutId = setTimeout(() => {
+      abortReason = 'total';
+      controller.abort();
+    }, requestTimeoutMs);
+    const armIdleTimeout = () => {
+      if (idleTimeoutId !== null) clearTimeout(idleTimeoutId);
+      idleTimeoutId = setTimeout(() => {
+        abortReason = 'idle';
+        controller.abort();
+      }, streamIdleTimeoutMs);
+    };
+    clearAllTimeouts = () => {
+      clearTimeout(timeoutId);
+      if (idleTimeoutId !== null) clearTimeout(idleTimeoutId);
+    };
 
     const chatBody = { message: text, stream: true };
-    if (currentSessionId) chatBody.session_id = currentSessionId;
+    if (requestSessionId) chatBody.session_id = requestSessionId;
     const resp = await apiFetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(chatBody),
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
-    removeTyping();
 
     if (!resp.ok) {
+      assistantMsg.closest('.msg-row')?.remove();
       const err = await resp.text();
-      addError(`❌ 错误 (${resp.status}): ${err}`, text);
+      if (requestIsVisible(requestKey, requestSessionId)) {
+        addError(`❌ 错误 (${resp.status}): ${err}`, text);
+      }
       return;
     }
 
-    const assistantMsg = addMsg('assistant', '', true);
-    let fullText = '';
-    let returnedSid = null;
     const contentType = resp.headers.get('content-type') || '';
-
     if (contentType.includes('text/event-stream')) {
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
       let renderedDone = false;
-      while (true) {
+      let streamEnded = false;
+      while (!streamEnded) {
+        armIdleTimeout();
         const { done, value } = await reader.read();
+        if (idleTimeoutId !== null) clearTimeout(idleTimeoutId);
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
@@ -1586,37 +1819,115 @@ async function sendMessage(forceText) {
           if (!line.startsWith('data: ')) continue;
           const jsonStr = line.slice(6);
           if (jsonStr === '[DONE]') {
-            // The server closes the stream only after its persistence `finally`
-            // block completes. Do not leave the reader early here.
-            continue;
+            // [DONE] is authoritative.  Do not wait for a clean TCP/HTTP EOF: a
+            // backend persistence task may still be finishing after the answer
+            // was delivered.  Cancelling the reader also releases the session
+            // lock promptly.
+            streamEnded = true;
+            try { await reader.cancel(); } catch (_) {}
+            break;
           }
           try {
             const obj = JSON.parse(jsonStr);
             if (obj.session_id) returnedSid = obj.session_id;
+
+            // SSE 错误帧也属于一次已结束的请求。后端会把上游 500/Jinja
+            // 错误放在 error 字段中；不能只等 [DONE]，否则占位气泡会一直空着，
+            // 用户也看不到可操作的错误提示。
+            if (obj.error) {
+              const detail = String(obj.error);
+              let friendly = 'LLM 调用失败，请检查模型服务状态和配置。';
+              if (/system message must be at the beginning/i.test(detail)) {
+                friendly = '本地模型拒绝了对话消息格式：system 消息必须位于第一条。系统已自动整理消息，请重试；若仍失败请新建会话。';
+              } else if (/no user query found in messages/i.test(detail)) {
+                friendly = '本地模型拒绝了对话消息格式：请求中没有 user 消息。系统已自动保留当前问题，请重试；若仍失败请新建会话。';
+              } else if (/jinja exception|chat template/i.test(detail)) {
+                friendly = '本地模型的 chat template 无法处理当前消息格式，请重试；详细原因已记录在请求日志中。';
+              }
+              runTrace.add('error', '请求失败', friendly);
+              fullText = `❌ ${friendly}`;
+              formalAnswer.innerHTML = renderMd(fullText);
+              renderedDone = true;
+              continue;
+            }
+
+            // ``progress`` is transient UI state only; it must never become
+            // part of the assistant's persisted/final answer.
+            if (obj.progress) {
+              const progress = obj.progress;
+              if (progress === 'tool:done') {
+                const result = obj.tool_result || {};
+                runTrace.add(result.ok === false ? 'error' : 'result',
+                  result.ok === false ? '工具失败' : '工具完成',
+                  result.name ? `${result.name}${result.ok === false ? ' · 已降级' : ''}` : '已完成');
+              } else if (progress.startsWith('tool:')) {
+                const call = obj.tool_call || {};
+                runTrace.tools += 1;
+                const detail = call.arguments ? compactTraceDetail(call.arguments) : '';
+                runTrace.activeTool = runTrace.add('tool', `调用工具：${call.name || progress.slice(5)}`, detail);
+                runTrace.update();
+              } else if (progress === 'context:compacted') {
+                const context = obj.context || {};
+                const detail = context.dropped_messages
+                  ? `已压缩 ${context.dropped_messages} 条较早消息，保留当前任务与最近工具结果`
+                  : '已按上下文预算裁剪历史内容';
+                runTrace.add('thinking', '上下文已自动压缩', detail);
+              } else if (progress === 'thinking') {
+                runTrace.add('thinking', '思考中…');
+              } else {
+                runTrace.add('thinking', progress);
+              }
+              if (requestIsVisible(requestKey, requestSessionId)) {
+                chat.scrollTop = chat.scrollHeight;
+              }
+              continue;
+            }
+
+            // Final answer is deliberately a separate frame from transient
+            // thinking/tool progress. This prevents planning prose from being
+            // rendered as a stream of official assistant messages.
+            if (obj.final) {
+              if (!renderedDone) {
+                fullText = obj.content || '';
+                formalAnswer.innerHTML = renderMd(fullText);
+                renderedDone = true;
+              }
+              if (requestIsVisible(requestKey, requestSessionId)) {
+                chat.scrollTop = chat.scrollHeight;
+              }
+              continue;
+            }
+
             if (obj.token) {
               fullText += obj.token;
-              assistantMsg.innerHTML = renderMd(fullText);
-              chat.scrollTop = chat.scrollHeight;
+              formalAnswer.innerHTML = renderMd(fullText);
+              if (requestIsVisible(requestKey, requestSessionId)) {
+                chat.scrollTop = chat.scrollHeight;
+              }
             } else if (obj.done && obj.content && !renderedDone) {
               renderedDone = true;
               if (!fullText) {
                 fullText = obj.content;
-                assistantMsg.innerHTML = renderMd(fullText);
+                formalAnswer.innerHTML = renderMd(fullText);
               }
-              chat.scrollTop = chat.scrollHeight;
+              if (requestIsVisible(requestKey, requestSessionId)) {
+                chat.scrollTop = chat.scrollHeight;
+              }
             }
-          } catch(e) {}
+          } catch(e) {
+            // 忽略单个损坏的 SSE 帧，继续消费后续帧并让后端完成持久化。
+          }
         }
       }
+      runTrace.finish();
     } else {
       const data = await resp.json();
       fullText = data.reply || data.content || '';
       if (data.session_id) returnedSid = data.session_id;
-      assistantMsg.innerHTML = renderMd(fullText);
-      chat.scrollTop = chat.scrollHeight;
+      formalAnswer.innerHTML = renderMd(fullText);
     }
 
-    // Add timestamp
+    runTrace.finish();
     const row = assistantMsg.closest('.msg-row');
     if (row) {
       const timeDiv = document.createElement('div');
@@ -1624,7 +1935,6 @@ async function sendMessage(forceText) {
       timeDiv.textContent = getTimeStr();
       row.appendChild(timeDiv);
 
-      // Add copy + speak actions
       const actions = document.createElement('div');
       actions.className = 'msg-actions';
       const copyBtn = document.createElement('button');
@@ -1638,41 +1948,44 @@ async function sendMessage(forceText) {
       };
       actions.appendChild(copyBtn);
 
-      // TTS button
       const speakBtn = document.createElement('button');
       speakBtn.className = 'msg-action-btn';
       speakBtn.textContent = '🔊';
       speakBtn.title = currentLang === 'cn' ? '朗读' : 'Read aloud';
       speakBtn.onclick = () => speakText(fullText);
       actions.appendChild(speakBtn);
-
       row.appendChild(actions);
     }
 
-    if (!fullText.trim()) assistantMsg.textContent = '(空回复)';
+    if (!fullText.trim()) formalAnswer.textContent = '(空回复)';
 
-    // 读回后端真实 session_id 并持久化; 刷新侧栏列表
-    const wasNew = !currentSessionId;
-    if (returnedSid) setSessionId(returnedSid);
-    if (auth && currentSessionId) {
+    // 只有请求仍属于当前会话时，才能切换当前 sid；并行请求不能互相抢占会话。
+    const visible = requestIsVisible(requestKey, requestSessionId);
+    const wasNew = !requestSessionId;
+    if (returnedSid && visible) setSessionId(returnedSid);
+    if (auth) {
       fetchSessions().then(() => {
         renderSessionList();
-        if (wasNew) toggleSidebar(false);
+        if (wasNew && visible) toggleSidebar(false);
       });
     }
+    requestFinished = true;
   } catch(e) {
-    removeTyping();
-    if (e.name === 'AbortError') {
-      addError('❌ 请求超时（60秒），请重试', text);
-    } else {
-      addError(`❌ 连接失败: ${e.message}`, text);
+    assistantMsg.closest('.msg-row')?.remove();
+    if (requestIsVisible(requestKey, requestSessionId)) {
+      if (e.name === 'AbortError') {
+        const timeoutLabel = abortReason === 'idle' ? '流式响应长时间无新内容' : '请求超时';
+        addError(`❌ ${timeoutLabel}，请重试`, text);
+      } else {
+        addError(`❌ 连接失败: ${e.message}`, text);
+      }
     }
+  } finally {
+    clearAllTimeouts();
+    activeRequests.delete(requestKey);
+    updateSendAvailability();
+    if (requestIsVisible(requestKey, requestSessionId)) input.focus();
   }
-
-  loading = false;
-  sendBtn.disabled = false;
-  spinner.classList.remove('active');
-  input.focus();
 }
 
 // ── i18n (CN/EN) ────────────────────────────────
@@ -1913,3 +2226,6 @@ document.getElementById('authForm').addEventListener('submit', (e) => {
 </script>
 </body>
 </html>
+
+
+

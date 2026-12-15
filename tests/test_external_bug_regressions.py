@@ -11,7 +11,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from my_agent.core.context_assembler import _message_tokens, fit_messages_to_budget
+from my_agent.core.context_assembler import (
+    _message_tokens, fit_messages_to_budget, normalize_messages_for_chat_template,
+)
 from my_agent.core.engine import _explicit_workspace_file
 from my_agent.graph.graph import Graph
 from my_agent.graph.node import node
@@ -270,3 +272,32 @@ def test_enhanced_initialization_rolls_back_all_attributes(monkeypatch) -> None:
             "_hallucination_detector", "_citation_system", "_multi_index",
         )
     )
+
+
+
+def test_normalize_legacy_history_for_strict_local_chat_template() -> None:
+    from my_agent.types.message import ToolCall
+
+    call = ToolCall(id="call-1", name="get_time", arguments={})
+    messages = [
+        Message.system("canonical system"),
+        Message.user("first question"),
+        Message.assistant("", tool_calls=[call]),
+        Message.tool_result("orphan", "ignore me"),
+        Message.tool_result("call-1", "time result"),
+        Message.assistant("first answer"),
+        Message.system("duplicate system"),
+        Message.user("second question"),
+        Message.assistant(""),
+        Message.user("latest question"),
+    ]
+
+    normalized = normalize_messages_for_chat_template(messages)
+    assert normalized[0].role.value == "system"
+    assert sum(m.role.value == "system" for m in normalized) == 1
+    assert all(m.role.value != "tool" or m.tool_call_id == "call-1" for m in normalized)
+    assert not any(m.role.value == "assistant" and not m.content and not m.tool_calls for m in normalized)
+    assert normalized[-1].role.value == "user"
+    assert normalized[-1].content == "latest question"
+    # Request-local normalization must not rewrite the restored session.
+    assert sum(m.role.value == "system" for m in messages) == 2
