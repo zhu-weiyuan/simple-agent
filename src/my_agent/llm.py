@@ -40,11 +40,11 @@ class LLMClient:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.timeout_seconds = self._positive_timeout(
-            timeout_seconds if timeout_seconds is not None else os.getenv("REQUEST_TIMEOUT_SECONDS", "120"),
+            timeout_seconds if timeout_seconds is not None else os.getenv("REQUEST_TIMEOUT_SECONDS", "3600"),
             "timeout_seconds",
         )
         self.stream_idle_timeout_seconds = self._positive_timeout(
-            stream_idle_timeout_seconds if stream_idle_timeout_seconds is not None else os.getenv("STREAM_IDLE_TIMEOUT_SECONDS", "30"),
+            stream_idle_timeout_seconds if stream_idle_timeout_seconds is not None else os.getenv("STREAM_IDLE_TIMEOUT_SECONDS", "3600"),
             "stream_idle_timeout_seconds",
         )
 

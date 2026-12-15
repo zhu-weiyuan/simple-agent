@@ -16,7 +16,7 @@ class Bridge(ABC):
     """Bridge 基类"""
 
     @abstractmethod
-    def execute_command(self, command: str, timeout_ms: int = 15000) -> str: ...
+    def execute_command(self, command: str, timeout_ms: int = 3600000) -> str: ...
 
     @abstractmethod
     def read_file(self, path: str, max_bytes: int = 50000) -> str: ...
@@ -28,7 +28,7 @@ class Bridge(ABC):
 class LocalBridge(Bridge):
     """本地环境 Bridge"""
 
-    def execute_command(self, command: str, timeout_ms: int = 15000) -> str:
+    def execute_command(self, command: str, timeout_ms: int = 3600000) -> str:
         timeout_sec = max(timeout_ms / 1000, 1)
         ps_cmd = (
             "$OutputEncoding=[System.Text.UTF8Encoding]::new($true);"

@@ -131,7 +131,7 @@ class JobManager:
             db.commit()
 
     def submit_process(self, command: List[str], cwd: str | Path, session_id: str = "default",
-                       tool_name: str = "job", timeout_seconds: float = 120) -> Dict[str, Any]:
+                       tool_name: str = "job", timeout_seconds: float = 3600) -> Dict[str, Any]:
         if not command:
             raise ValueError("command cannot be empty")
         workdir = Path(cwd).resolve()

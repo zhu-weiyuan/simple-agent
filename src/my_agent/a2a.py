@@ -513,8 +513,8 @@ class A2AClient:
     UNKNOWN rather than FAILED because the remote task may already be running.
     """
 
-    def __init__(self, endpoint: str, timeout: float = 5.0,
-                 poll_interval: float = 1.0, task_timeout: float = 60.0):
+    def __init__(self, endpoint: str, timeout: float = 300.0,
+                 poll_interval: float = 1.0, task_timeout: float = 3600.0):
         self.endpoint = endpoint.rstrip("/")
         self.timeout = max(0.1, float(timeout))  # per-HTTP-request transport timeout
         self.poll_interval = max(0.05, float(poll_interval))
@@ -663,7 +663,7 @@ class A2AServer:
     """
 
     def __init__(self, agent: Any, card: AgentCard, host: str = "0.0.0.0",
-                 port: int = 8090, task_timeout: float = 60.0,
+                 port: int = 8090, task_timeout: float = 3600.0,
                  max_workers: int = 4, db_path: str = "",
                  max_retained_tasks: int = 200,
                  on_terminal: Optional[Callable[[TaskStatus], None]] = None):
