@@ -104,17 +104,20 @@ def test_delete_session():
 
 
 def test_search_messages():
-    """Searching messages should find matching content."""
+    """Searching snapshots should find matching content (snapshots 为真相源)."""
     store, path = _get_store()
     try:
         store.create_session("search-001")
-        store.add_message("search-001", "user", "I love Python programming")
-        store.add_message("search-001", "assistant", "Python is great!")
-        store.add_message("search-001", "user", "Tell me about JavaScript")
+        store.replace_session_messages("search-001", [
+            {"role": "user", "content": "I love Python programming"},
+            {"role": "assistant", "content": "Python is great!"},
+            {"role": "user", "content": "Tell me about JavaScript"},
+        ])
 
         results = store.search_messages("Python")
         assert len(results) >= 1
         assert any("Python" in r["content"] for r in results)
+        assert "session_title" in results[0]
 
         # Case insensitive search (LIKE is case-insensitive on SQLite)
         results_lower = store.search_messages("python")
@@ -129,14 +132,18 @@ def test_export_session():
     try:
         sid = "export-001"
         store.create_session(sid, "Export Test")
-        store.add_message(sid, "user", "Question 1")
-        store.add_message(sid, "assistant", "Answer 1")
+        store.replace_session_messages(sid, [
+            {"role": "user", "content": "Question 1"},
+            {"role": "assistant", "content": "Answer 1"},
+        ])
 
         exported = store.export_session(sid)
         assert exported["session_id"] == sid
         assert exported["title"] == "Export Test"
         assert exported["message_count"] == 2
         assert len(exported["messages"]) == 2
+        assert exported["messages"][0]["role"] == "user"
+        assert exported["messages"][0]["content"] == "Question 1"
     finally:
         _cleanup(store, path)
 
@@ -152,7 +159,9 @@ def test_get_stats():
         assert stats["total_sessions"] == 0
 
         store.create_session("stats-001")
-        store.add_message("stats-001", "user", "Hello")
+        store.replace_session_messages("stats-001", [
+            {"role": "user", "content": "Hello"},
+        ])
 
         stats = store.get_stats()
         assert stats["total_sessions"] == 1

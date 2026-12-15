@@ -283,7 +283,11 @@ class SqliteConversationStore:
     _VALID_ROLES = {"user", "assistant", "system", "tool"}
 
     def add_message(self, session_id: str, role: str, content: str, metadata: Dict[str, Any] | None = None) -> int:
-        """Add a message to a conversation session."""
+        """Legacy 写 messages 表。
+
+        生产持久化已统一走 session_snapshots（replace_session_messages），
+        本方法仅为兼容旧脚本/测试保留，新代码不要调用。
+        """
         if role not in self._VALID_ROLES:
             raise ValueError(f"Invalid role '{role}'; expected one of {sorted(self._VALID_ROLES)}")
         with self._get_conn() as conn:
@@ -408,27 +412,49 @@ class SqliteConversationStore:
             return cursor.rowcount
 
     def search_messages(self, query: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Search messages by content (simple LIKE search)."""
+        """Search snapshot content by LIKE (session_snapshots 为唯一真相源)。
+
+        返回字段保持与旧 messages 表接口兼容：session_id/role/content/metadata/
+        created_at/session_title；快照无独立时间戳，created_at 置空串。
+        """
         with self._get_conn() as conn:
             rows = conn.execute(
-                """SELECT m.*, s.title as session_title 
-                   FROM messages m 
-                   JOIN sessions s ON m.session_id = s.id 
-                   WHERE m.content LIKE ? 
-                   ORDER BY m.created_at DESC 
+                """SELECT sn.session_id, sn.role, sn.content, sn.metadata,
+                          '' AS created_at, s.title AS session_title
+                   FROM session_snapshots sn
+                   JOIN sessions s ON sn.session_id = s.id
+                   WHERE sn.content LIKE ?
+                   ORDER BY sn.seq DESC
                    LIMIT ?""",
                 (f"%{query}%", limit),
             ).fetchall()
 
-        return [dict(row) for row in rows]
+        results = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["metadata"] = json.loads(item["metadata"]) if item["metadata"] else {}
+            except json.JSONDecodeError:
+                item["metadata"] = {}
+            results.append(item)
+        return results
 
     def export_session(self, session_id: str) -> Dict[str, Any]:
-        """Export a complete session as JSON-serializable dict."""
+        """Export a complete session as JSON-serializable dict (from snapshots)."""
         session = self.get_session_info(session_id)
         if not session:
             raise ValueError(f"Session {session_id} not found")
 
-        messages = self.get_conversation(session_id, limit=10000)
+        rows = self.load_session_messages(session_id)
+        messages = [
+            {
+                "role": r["role"],
+                "content": r["content"],
+                "created_at": "",  # 快照无独立时间戳，保持接口字段
+                "metadata": r["metadata"],
+            }
+            for r in rows
+        ]
 
         return {
             "session_id": session_id,
@@ -443,7 +469,8 @@ class SqliteConversationStore:
         """Get database statistics."""
         with self._get_conn() as conn:
             total_sessions = conn.execute("SELECT COUNT(*) as count FROM sessions").fetchone()["count"]
-            total_messages = conn.execute("SELECT COUNT(*) as count FROM messages").fetchone()["count"]
+            # session_snapshots 为唯一真相源；messages 表为 legacy 遗留，不再计入统计
+            total_messages = conn.execute("SELECT COUNT(*) as count FROM session_snapshots").fetchone()["count"]
 
             # Average messages per session
             avg_row = conn.execute(
