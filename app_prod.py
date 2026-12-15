@@ -78,6 +78,7 @@ from my_agent.memory.sqlite_store import SqliteConversationStore
 from my_agent.session_manager import SessionManager, new_session_id
 from my_agent.types.session import SessionState
 from my_agent.cost_tracker import CostTracker
+from my_agent.tool_call_log import ToolCallRecorder
 from my_agent.gateway import (
     BudgetExceededError, BudgetPolicy, ModelGateway, ModelRoute)
 from my_agent.router import RouteRule, RoutingPriority, RuleBasedRouter
@@ -352,6 +353,8 @@ session_manager = SessionManager(
     system_prompt=compose_system_prompt(SYSTEM_PROMPT),
     store=_sqlite_store, max_sessions=MAX_SESSIONS)
 cost_tracker = CostTracker(db_path=DB_PATH)
+# SA-01: 工具调用审计记录器（内存缓冲，关停 flush 到 tool_calls 表）
+tool_call_recorder = ToolCallRecorder(db_path=DB_PATH)
 
 # ── 用户身份 + 用户级长期记忆 单例 ───────────────────────────
 user_store = UserStore(DB_PATH)
@@ -749,6 +752,8 @@ engine._compaction_engine = _compaction_engine
 if async_llm is not None:
     async_llm.idle_timeout = LLM_IDLE_TIMEOUT_SECONDS
     engine.set_async_llm(async_llm.achat, async_llm.astream)
+# SA-01: 注入工具调用审计记录器
+engine.set_tool_recorder(tool_call_recorder)
 
 
 a2a_hub: Optional[A2AHub] = None
@@ -981,6 +986,10 @@ async def lifespan(app: FastAPI):
         cost_tracker.flush_to_sqlite()
     except Exception as e:  # noqa: BLE001
         logger.warning("[SHUTDOWN] cost flush failed: %s", e)
+    try:
+        tool_call_recorder.flush_to_sqlite()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[SHUTDOWN] tool_call flush failed: %s", e)
     if a2a_hub is not None:
         await asyncio.to_thread(a2a_hub.shutdown)
         a2a_hub = None

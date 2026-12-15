@@ -276,6 +276,8 @@ class AgentLoop:
         self._llm_call_fn = llm_call_fn
         self._llm_stream_fn = llm_stream_fn
         self._tool_registry = tool_registry
+        # SA-01: 工具调用审计记录器（可选，由 SimpleAgentLoop 透传注入）
+        self._tool_recorder: Optional[Any] = None
         self._system_prompt_base = system_prompt
         self._max_parallel_tool_calls = max_parallel_tool_calls
         self._max_tool_calls = max_tool_calls
@@ -314,6 +316,10 @@ class AgentLoop:
         self._activity_done: Optional[asyncio.Future] = None
         self._status_listeners: List[Callable[[AgentStatus], None]] = []
         self._event_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
+
+    def set_tool_recorder(self, recorder: Optional[Any]) -> None:
+        """SA-01: 注入工具调用审计记录器（可选）。"""
+        self._tool_recorder = recorder
 
     @property
     def status(self) -> AgentStatus:
@@ -1513,7 +1519,9 @@ class AgentLoop:
             })
 
             try:
+                _call_started = time.time()
                 result = await self._execute_tool(tc)
+                _call_finished = time.time()
                 is_error = isinstance(result, str) and result.startswith("错误:")
 
                 self._session.append(SessionEventType.TOOL_RESULT.value, {
@@ -1532,6 +1540,28 @@ class AgentLoop:
                     "content": result,
                     "is_error": is_error,
                 })
+
+                # SA-01: 工具调用审计落库（内存缓冲，关停/周期 flush），失败不影响主链路
+                if self._tool_recorder is not None:
+                    try:
+                        _args = tc.get("arguments", {})
+                        try:
+                            _encoded = json.dumps(_args, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                        except (TypeError, ValueError):
+                            _encoded = repr(_args)
+                        self._tool_recorder.record(
+                            session_id=self._session.id,
+                            tool_name=tc.get("name", ""),
+                            arguments=_args,
+                            result=result,
+                            is_error=is_error,
+                            idempotency_key=f"dsh:{tc.get('name', '')}:{_encoded}",
+                            started_at=_call_started,
+                            finished_at=_call_finished,
+                            error_message=result if is_error else None,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
 
                 # 追踪探索进度
                 if not is_error and self._exploration_state is not None:

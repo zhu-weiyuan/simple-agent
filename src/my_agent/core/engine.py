@@ -626,6 +626,8 @@ class QueryEngine:
         # keeping them optional preserves lightweight library and unit-test use.
         self._artifact_store = artifact_store
         self._event_log = event_log
+        # SA-01: 工具调用审计记录器（可选，由应用注入）
+        self._tool_recorder: Optional[Any] = None
         self.permission_policy = permission_policy or PermissionPolicy()
         self.file_observations = file_observations or FileObservationStore()
         # A timed-out Python thread cannot be safely killed. Keep a bounded
@@ -659,6 +661,10 @@ class QueryEngine:
                 stream_fn: Optional[LLMStreamFn] = None) -> None:
         self._llm_call_fn = call_fn
         self._llm_stream_fn = stream_fn
+
+    def set_tool_recorder(self, recorder: Optional[Any]) -> None:
+        """注入工具调用审计记录器（ToolCallRecorder），可选。"""
+        self._tool_recorder = recorder
 
     def set_async_llm(self, achat_fn: AsyncLLMCallFn,
                       astream_fn: Optional[AsyncLLMStreamFn] = None) -> None:
@@ -695,6 +701,8 @@ class QueryEngine:
             call_fn=self._llm_call_fn,
             stream_fn=self._async_stream_fn,
         )
+        # SA-01: 把审计记录器透传到 DSH AgentLoop 的工具执行点
+        loop.attach_tool_recorder(self._tool_recorder)
         # Retain the most recently created loop for backwards-compatible
         # diagnostics only; request execution uses the local return value.
         self._simple_agent_loop = loop
@@ -1257,11 +1265,29 @@ class QueryEngine:
                         "progress": f"tool:{tc.name}",
                         "tool_call": {"name": tc.name, "arguments": tc.arguments},
                     }
+                _call_started = time.time()
                 result = await self._aexecute_tool(tc, semaphore, session_id=session_id, trace_id=ctx.request_id)
+                _call_finished = time.time()
                 executed_tool_results[fingerprint] = result
                 is_error = self._is_tool_error(result)
                 guard.record_tool_result(tc.name, result, is_error)
                 sess.append(Message.tool_result(tc.id, result, is_error=is_error))
+                # SA-01: 工具调用审计落库（内存缓冲，关停/周期 flush），失败不影响主链路
+                if self._tool_recorder is not None:
+                    try:
+                        self._tool_recorder.record(
+                            session_id=session_id,
+                            tool_name=tc.name,
+                            arguments=tc.arguments,
+                            result=result,
+                            is_error=is_error,
+                            idempotency_key=fingerprint,
+                            started_at=_call_started,
+                            finished_at=_call_finished,
+                            error_message=result if is_error else None,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                 if tc.name in _TERMINAL_ACTION_TOOLS:
                     # Test/lint output is itself the requested artifact. Stop
                     # here so a model cannot repeat an expensive action.

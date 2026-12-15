@@ -187,6 +187,11 @@ class SimpleAgentLoop:
         if stream_fn:
             self._dsh_loop._llm_stream_fn = stream_fn
 
+    def attach_tool_recorder(self, recorder: Optional[Any]) -> None:
+        """SA-01: 透传工具调用审计记录器到 DSH AgentLoop。"""
+        if recorder is not None and hasattr(self._dsh_loop, "set_tool_recorder"):
+            self._dsh_loop.set_tool_recorder(recorder)
+
     def _dsh_call(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]):
         """Adapt QueryEngine's async LLM call to DSH's sync callback."""
         raise RuntimeError("DSH sync callback is not configured")
