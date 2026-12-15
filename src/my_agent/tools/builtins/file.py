@@ -48,7 +48,7 @@ def _is_sensitive(path: Path) -> bool:
     return name in _SENSITIVE_NAMES or name.startswith(".env.") or name.endswith(_SENSITIVE_SUFFIXES)
 
 
-def _safe_text(path: Path, max_bytes: int = 50_000) -> Tuple[Optional[str], Optional[str]]:
+def _safe_text(path: Path, max_bytes: int = 500_000) -> Tuple[Optional[str], Optional[str]]:
     try:
         size = path.stat().st_size
         if size > max_bytes:
@@ -90,7 +90,7 @@ class ReadFileTool(BaseTool):
         assert content is not None
         if self.observations is not None:
             self.observations.observe(str(params.get("_session_id", "default")), p)
-        retained, omitted = retain_text(content, 10_000)
+        retained, omitted = retain_text(content, 50_000)
         return retained + format_text_notice(
             "文件内容", omitted, "请使用 read_file_range 读取所需行范围。"
         )
@@ -206,7 +206,7 @@ class ReadFileRangeTool(BaseTool):
         if end < start:
             return "错误:end_line 不能小于 start_line"
         end = min(end, start + 299)
-        text, error = _safe_text(p, max_bytes=200_000)
+        text, error = _safe_text(p, max_bytes=2_000_000)
         if error:
             return error
         assert text is not None
@@ -313,7 +313,7 @@ class ReadJsonTool(BaseTool):
         except json.JSONDecodeError as exc:
             return f"JSON 解析失败:第{exc.lineno}行第{exc.colno}列"
         rendered = json.dumps(value, ensure_ascii=False, indent=2)
-        retained, omitted = retain_text(rendered, 20_000)
+        retained, omitted = retain_text(rendered, 100_000)
         return retained + format_text_notice(
             "JSON 内容", omitted, "请改用更小的 JSON 文件或增加查询过滤。"
         )
@@ -364,7 +364,7 @@ class GitStatusTool(BaseTool):
             result = subprocess.run(["git", "status", "--short", "--branch"], cwd=str(cwd), capture_output=True, text=True,
                                     encoding="utf-8", errors="replace", timeout=10)
             output = (result.stdout or result.stderr).strip()
-            retained, omitted = retain_text(output, 8_000)
+            retained, omitted = retain_text(output, 50_000)
             return (retained or "工作区干净") + format_text_notice(
                 "Git 状态", omitted, "请在终端中查看完整输出。"
             )
@@ -404,7 +404,7 @@ class GitDiffTool(BaseTool):
         try:
             result = subprocess.run(args, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             output = (result.stdout or result.stderr).strip()
-            retained, omitted = retain_text(output, 12_000)
+            retained, omitted = retain_text(output, 100_000)
             return (retained or "没有差异") + format_text_notice(
                 "Git diff", omitted, "请按文件或更小的变更范围查看。"
             )
@@ -473,7 +473,7 @@ class RunTestsTool(BaseTool):
             result = subprocess.run(command, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
             output = ((result.stdout or "") + ("\n" + result.stderr if result.stderr else "")).strip()
             status = "通过" if result.returncode == 0 else f"失败（退出码{result.returncode}）"
-            retained, omitted = retain_text(output, 12_000)
+            retained, omitted = retain_text(output, 100_000)
             rendered = f"{runner} {status}\n{retained}" if retained else f"{runner} {status}"
             return rendered + format_text_notice(
                 f"{runner} 输出", omitted, "请缩小 target 或作为后台任务运行后读取完整日志。"
@@ -569,6 +569,74 @@ class EditFileTool(BaseTool):
             return f"已编辑文件: {path}（替换 {count if bool(params.get('replace_all', False)) else 1} 处）"
         except OSError as exc:
             return f"编辑文件失败:{type(exc).__name__}: {exc}"
+
+
+class ReadMultipleFilesTool(BaseTool):
+    """一次性读取多个已知文件，减少工具调用轮次。"""
+
+    name = "read_multiple_files"
+    description = 'Read multiple known text files in one call. Use when you need to read several files and their exact paths are known. Returns a map of path -> content (truncated to 10KB each).'
+    parameters = {
+        "type": "object",
+        "properties": {
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "文件路径列表",
+                "minItems": 1,
+                "maxItems": 20
+            }
+        },
+        "required": ["paths"]
+    }
+    tags = ["file", "read", "batch"]
+    permission_level = "ask"
+
+    def __init__(self, observations: Optional[FileObservationStore] = None) -> None:
+        self.observations = observations
+
+    def execute(self, params: Dict[str, Any]) -> str:
+        paths = params.get("paths", [])
+        if not isinstance(paths, list) or not paths:
+            return "错误: paths 必须是非空数组"
+        if len(paths) > 20:
+            return "错误: 单次最多读取 20 个文件"
+
+        results = {}
+        for path_str in paths:
+            path_str = str(path_str).strip()
+            if not path_str:
+                results[path_str] = "错误: 空路径"
+                continue
+            p, error = _resolve_path(path_str)
+            if error:
+                results[path_str] = error
+                continue
+            assert p is not None
+            if _is_sensitive(p):
+                results[path_str] = "安全限制:拒绝读取凭据、私钥或环境变量文件"
+                continue
+            if not p.exists():
+                results[path_str] = f"文件不存在:{path_str}"
+                continue
+            if not p.is_file():
+                results[path_str] = f"不是文件:{path_str}"
+                continue
+            content, error = _safe_text(p, max_bytes=50_000)
+            if error:
+                results[path_str] = error
+                continue
+            assert content is not None
+            if self.observations is not None:
+                session_id = str(params.get("_session_id", "default"))
+                self.observations.observe(session_id, p)
+            retained, omitted = retain_text(content, 50_000)
+            results[path_str] = retained + format_text_notice(
+                "文件内容", omitted, "如需完整内容请用 read_file_range。"
+            )
+
+        import json
+        return json.dumps(results, ensure_ascii=False, indent=2)
 
 
 
