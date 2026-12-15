@@ -177,13 +177,23 @@ JOB_RETENTION_MAX_OUTPUT_BYTES = max(0, int(os.environ.get("JOB_RETENTION_MAX_OU
 
 
 # ── API Key Auth Decorator (P0 修复版保留) ────────────────────
+def _is_production_env() -> bool:
+    """与 auth.py 生产判定对齐：ENVIRONMENT/APP_ENV 为 prod/production。"""
+    env = os.environ.get("ENVIRONMENT", os.environ.get("APP_ENV", "")).strip().lower()
+    return env in {"prod", "production"}
+
+
 def auth_required(func):
     """Minimal API-key auth: X-API-Key vs API_KEYS env (comma separated).
-    API_KEYS 为空时放行(与 dev 行为一致)。"""
+    DEV_AUTH_BYPASS 旁路仅在非生产环境生效；生产环境强制走 API_KEYS 校验。
+    注意：API_KEYS 为空时不校验直接放行（沿用 dev 行为），这是风险点，
+    生产部署必须显式配置 API_KEYS，不能依赖空值放行。"""
     @functools.wraps(func)
     async def wrapper(*args, **kwargs):
-        # 开发模式跳过认证(与旧版 .env 的 DEV_AUTH_BYPASS=1 约定保持兼容)
-        if os.environ.get("DEV_AUTH_BYPASS", "").strip() in ("1", "true", "yes"):
+        # 开发模式跳过认证(与旧版 .env 的 DEV_AUTH_BYPASS=1 约定保持兼容)；
+        # 生产环境即使开启旁路也不再放行，必须校验 API_KEYS。
+        bypass = os.environ.get("DEV_AUTH_BYPASS", "").strip() in ("1", "true", "yes")
+        if bypass and not _is_production_env():
             return await func(*args, **kwargs)
         api_keys = [k.strip() for k in os.environ.get("API_KEYS", "").split(",")
                     if k.strip()]
@@ -196,6 +206,7 @@ def auth_required(func):
             provided = request.headers.get("X-API-Key") if request is not None else None
             if provided not in api_keys:
                 raise HTTPException(status_code=401, detail="Invalid or missing API key")
+        # API_KEYS 为空时此处直接放行（dev 兜底），生产请勿保持空值。
         return await func(*args, **kwargs)
     return wrapper
 
