@@ -240,7 +240,13 @@ class SessionManager:
             pass
         if info and isinstance(info.get("metadata"), dict):
             state.turn_count = int(info["metadata"].get("turn_count", 0) or 0)
-        # Ensure the first message is a system prompt
-        if not state.messages or state.messages[0].role.value != "system":
+        # Restore a single canonical system prompt at the head.  Detailed
+        # history cleanup is request-local in QueryEngine so a bad old snapshot
+        # cannot mutate the persisted session while another request is running.
+        systems = [m for m in state.messages if m.role.value == "system"]
+        if systems:
+            first = systems[0]
+            state.messages = [first] + [m for m in state.messages if m.role.value != "system"]
+        else:
             state.messages.insert(0, Message.system(self.system_prompt))
         return state

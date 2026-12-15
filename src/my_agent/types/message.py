@@ -157,21 +157,32 @@ class Message:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> Message:
-        """从 OpenAI 格式字典构建"""
+        """从 OpenAI 格式字典构建
+
+        SQLite 快照把完整 OpenAI 形式存入 metadata["openai"],
+        顶层缺 tool_calls/tool_call_id 时用它回填(否则恢复后出现孤儿 tool 消息)。
+        """
         import json
-        role = Role(data.get("role", "user"))
-        content = data.get("content", "") or ""
+        metadata = data.get("metadata", {}) or {}
+        openai_form = metadata.get("openai") if isinstance(metadata, dict) else None
+        if not isinstance(openai_form, dict):
+            openai_form = {}
+
+        role = Role(data.get("role") or openai_form.get("role") or "user")
+        content = data.get("content") or openai_form.get("content") or ""
 
         tool_calls: List[ToolCall] = []
-        if "tool_calls" in data:
-            for tc in data["tool_calls"]:
-                tool_calls.append(ToolCall(
-                    id=tc["id"],
-                    name=tc["function"]["name"],
-                    arguments=json.loads(tc["function"].get("arguments", "{}")),
-                ))
+        tool_calls_raw = data.get("tool_calls")
+        if not tool_calls_raw:
+            tool_calls_raw = openai_form.get("tool_calls") or []
+        for tc in tool_calls_raw:
+            tool_calls.append(ToolCall(
+                id=tc["id"],
+                name=tc["function"]["name"],
+                arguments=json.loads(tc["function"].get("arguments", "{}")),
+            ))
 
-        tool_call_id = data.get("tool_call_id", "")
+        tool_call_id = data.get("tool_call_id") or openai_form.get("tool_call_id") or ""
         is_error = bool(data.get("is_error", False))
 
         return cls(
