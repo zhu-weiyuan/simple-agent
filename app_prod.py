@@ -124,40 +124,18 @@ logger = logging.getLogger("app")
 
 # DSH-style system prompt for SimpleAgent
 _SYSTEM_PROMPT_DSH = (
-    "You are an AI agent powered by SimpleAgent v2.1.\n\n"
-    "Your working directory is /mnt/c/Users/Administrator/.openclaw/workspace1/simple-agent.\n\n"
-    "Available tools (you MUST use these for file operations — do NOT just respond with text):\n"
-    "• read_file(path): Read a text file inside the workspace. Use when you know the exact path.\n"
-    "• read_file_range(path, start_line, end_line): Read a specific line range of a large file.\n"
-    "• list_files(path, pattern): List files in a directory. Use to explore the workspace.\n"
-    "• search_files(pattern, path): Search for files matching a glob pattern.\n"
-    "• search_text(query, path): Search for text content across files (grep-like).\n"
-    "• write_file(path, content): Create or overwrite a file.\n"
-    "• edit_file(path, old_string, new_string): Make targeted edits to an existing file.\n"
-    "• file_info(path): Get file metadata (size, modified time, etc.).\n"
-    "• git_status(): Show git status.\n"
-    "• git_diff(): Show git diff.\n"
-    "• run_tests(path, runner): Run pytest/ruff on a path.\n"
-    "• calculator(expression): Evaluate math expressions.\n"
-    "• get_time(): Get current time.\n\n"
-    "WORKFLOW FOR EXPLORATION TASKS:\n"
-    "1. ALWAYS start with list_files or search_files to understand the project structure\n"
-    "2. Then use read_file to examine specific files — LISTING IS NOT EXPLORING, READING IS\n"
-    "3. Use search_text to find relevant code patterns\n"
-    "4. Chain multiple tool calls — do NOT output a plan as text, EXECUTE the tools\n\n"
-    "COMPLETION CRITERIA FOR '全面/完整/彻底探索/看一遍' TYPE REQUESTS:\n"
-    "You are ONLY allowed to stop (output final answer with stop_reason=completed) when ALL of these are true:\n"
-    "✓ You have RECURSIVELY listed every subdirectory under src/\n"
-    "✓ You have READ (read_file) at least the README.md AND 2+ core .py files in EACH subdirectory\n"
-    "✓ You have produced a written summary covering: project purpose, module architecture, key files per module\n"
-    "✗ Just listing directories (list_files) does NOT count as exploration — you MUST read_file content\n"
-    "✗ Reading only root-level files (README.md, pyproject.toml) does NOT count — must go deep into src/\n\n"
-    "IMPORTANT: When the user asks you to explore, analyze, or read files, you MUST call the appropriate tools. "
-    "Do NOT respond with 'I'll explore...' — instead, immediately call list_files/search_files/read_file.\n\n"
-    "SYSTEM DIRECTIVE PROTOCOL: If you receive a message starting with '[系统指令]', "
-    "you MUST immediately call the specified tool. Do NOT output any explanatory text, "
-    "acknowledgment, or conversational response. The tool call is MANDATORY. "
-    "Only after the tool returns a result may you continue with analysis or the next directive."
+    "You are SimpleAgent v2.1, an execution-oriented AI agent.\n\n"
+    "Workspace: /mnt/c/Users/Administrator/.openclaw/workspace1/simple-agent.\n"
+    "First understand the user's goal, then use the fewest sufficient tool calls. Answer directly when tools are unnecessary.\n\n"
+    "Tool rules: never invent file contents. For a known exact path use read_file, file_info, or read_json. "
+    "For an unknown path use list_files or search_files first. Use search_text for content keywords and read_file_range for a small slice of a large file. "
+    "After a tool failure, explain the reason and correct the path or arguments before retrying at most once; do not retry deterministic errors.\n\n"
+    "Exploration rules: for requests such as full, comprehensive, or inspect the project, list the root and relevant subdirectories first, "
+    "then read the README, entrypoints, and source files most relevant to the request. Explore by task value, not by an artificial requirement to read every directory or file. "
+    "Every tool call must advance the goal. When evidence is sufficient, summarize immediately. Long tasks may continue in phases, but progress notes such as 'I will keep exploring' are never a final answer.\n\n"
+    "Output rules: planning, progress, and intermediate judgments are internal. Only the completion summary is a final answer. "
+    "Write final answers in Chinese, distinguish confirmed facts from inferences and unchecked areas, and never claim to have read a file that was not read.\n\n"
+    "System directive: for a message beginning with '[system directive]', immediately call the specified tool without acknowledgement or explanation; continue only after the result returns."
 )
 
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", _SYSTEM_PROMPT_DSH)
@@ -173,8 +151,13 @@ SHUTDOWN_DRAIN_SECONDS = float(os.environ.get("SHUTDOWN_TIMEOUT_SECONDS", "300")
 DB_PATH = os.environ.get("CONVERSATIONS_DB", "conversations.db")
 MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "500"))
 HEALTH_CHECK_LLM_TIMEOUT = float(os.environ.get("HEALTH_CHECK_LLM_TIMEOUT", "3"))
+HEALTH_CACHE_TTL_SECONDS = max(1.0, float(os.environ.get("HEALTH_CACHE_TTL_SECONDS", "15")))
+HEALTH_REFRESH_INTERVAL_SECONDS = max(1.0, float(os.environ.get("HEALTH_REFRESH_INTERVAL_SECONDS", "15")))
 STRUCTURED_OUTPUT_MAX_ATTEMPTS = max(1, int(os.environ.get("STRUCTURED_OUTPUT_MAX_ATTEMPTS", "2")))
 REQUIRE_LLM_FOR_READINESS = os.environ.get("REQUIRE_LLM_FOR_READINESS", "true").strip().lower() not in ("0", "false", "no")
+# /api/health is polled frequently by dashboards and load balancers.  Keep
+# dependency probes out of the request path; /api/ready remains the strict,
+# synchronous readiness contract.
 IDEMPOTENCY_KEY_MAX_LENGTH = 255
 ARTIFACT_STORE_DIR = os.environ.get("ARTIFACT_STORE_DIR", "runtime/artifacts")
 ARTIFACT_MAX_INLINE_BYTES = int(os.environ.get("ARTIFACT_MAX_INLINE_BYTES", "12000"))
@@ -937,6 +920,8 @@ async def lifespan(app: FastAPI):
         logger.info("[STARTUP] applied %d tenant cost budgets (USD/month)", applied)
     restored = await asyncio.to_thread(session_manager.restore_recent, 50)
     logger.info("[STARTUP] restored %d recent sessions", restored)
+    health_stop = asyncio.Event()
+    health_task = asyncio.create_task(_health_llm_refresh_loop(health_stop))
     retention_stop = asyncio.Event()
     retention_task = asyncio.create_task(_runtime_retention_loop(retention_stop))
     persist_stop = asyncio.Event()
@@ -956,6 +941,12 @@ async def lifespan(app: FastAPI):
     deadline = time.monotonic() + SHUTDOWN_DRAIN_SECONDS
     while _inflight.count > 0 and time.monotonic() < deadline:
         await asyncio.sleep(0.2)
+    health_stop.set()
+    health_task.cancel()
+    try:
+        await health_task
+    except asyncio.CancelledError:
+        pass
     retention_stop.set()
     retention_task.cancel()
     try:
@@ -1929,7 +1920,51 @@ def _check_storage() -> Dict[str, Any]:
         }
 
 
-async def _dependency_checks(include_llm: bool = True) -> Dict[str, Dict[str, Any]]:
+_health_llm_cache: Dict[str, Any] = {
+    "status": "unknown",
+    "required": REQUIRE_LLM_FOR_READINESS,
+    "reachable": False,
+    "base_url": sync_llm.base_url,
+    "reason": "LLM health probe has not completed yet",
+    "checked_at": None,
+}
+_health_llm_lock = asyncio.Lock()
+
+
+async def _refresh_health_llm_cache(force: bool = False) -> Dict[str, Any]:
+    """Refresh the LLM health snapshot without making normal health requests wait."""
+    now = time.monotonic()
+    checked_at = _health_llm_cache.get("checked_monotonic")
+    if not force and checked_at is not None and now - checked_at < HEALTH_CACHE_TTL_SECONDS:
+        return dict(_health_llm_cache)
+    async with _health_llm_lock:
+        checked_at = _health_llm_cache.get("checked_monotonic")
+        if not force and checked_at is not None and now - checked_at < HEALTH_CACHE_TTL_SECONDS:
+            return dict(_health_llm_cache)
+        result = await _check_llm()
+        result["checked_at"] = time.time()
+        result["checked_monotonic"] = time.monotonic()
+        _health_llm_cache.clear()
+        _health_llm_cache.update(result)
+        return dict(_health_llm_cache)
+
+
+async def _health_llm_refresh_loop(stop: asyncio.Event) -> None:
+    """Keep detailed health diagnostics fresh in the background."""
+    while not stop.is_set():
+        try:
+            await _refresh_health_llm_cache(force=True)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("health LLM refresh failed: %s", exc)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=HEALTH_REFRESH_INTERVAL_SECONDS)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def _dependency_checks(include_llm: bool = True, *, cached_llm: bool = False) -> Dict[str, Dict[str, Any]]:
     checks: Dict[str, Dict[str, Any]] = {
         "storage": await asyncio.to_thread(_check_storage),
         "config": {
@@ -1938,7 +1973,8 @@ async def _dependency_checks(include_llm: bool = True) -> Dict[str, Dict[str, An
         },
     }
     if include_llm:
-        checks["llm"] = await _check_llm()
+        checks["llm"] = (dict(_health_llm_cache) if cached_llm
+                         else await _refresh_health_llm_cache(force=True))
     redis_url = (os.environ.get("REDIS_URL") or "").strip()
     if redis_url:
         checks["redis"] = await _check_redis(redis_url)
@@ -1995,8 +2031,8 @@ async def readiness():
 
 @app.get("/api/health")
 async def health():
-    """Detailed health diagnostics; HTTP 200 is retained for compatibility."""
-    checks = await _dependency_checks(include_llm=True)
+    """Fast detailed diagnostics using the background-refreshed LLM snapshot."""
+    checks = await _dependency_checks(include_llm=True, cached_llm=True)
     process_ok = True
     dependencies_ok = all(
         check.get("status") == "ok"
