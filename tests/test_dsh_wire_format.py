@@ -42,6 +42,22 @@ def test_sanitize_openai_message_serializes_non_string_content():
     assert json.loads(out["content"]) == {"a": 1}
 
 
+def test_dsh_loop_uses_session_system_prompt_with_user_background():
+    from my_agent.core.engine import QueryEngine
+    from my_agent.types.session import SessionState
+
+    engine = QueryEngine("BASE")
+    session = SessionState.create("BASE")
+    session.update_system("BASE\n\n[用户背景 / USER BACKGROUND]\n- 我叫林小满")
+    loop = engine._ensure_simple_agent_loop(session)
+    assert "我叫林小满" in loop._dsh_loop._system_prompt_base
+
+    # 没有任何会话 system 内容时回退到引擎基础提示词
+    empty = SessionState(messages=[])
+    loop2 = engine._ensure_simple_agent_loop(empty)
+    assert loop2._dsh_loop._system_prompt_base == "BASE"
+
+
 def test_derive_messages_projects_internal_events_to_wire_format():
     sess = Session("s1")
     sess.append(SessionEventType.USER_MESSAGE.value,

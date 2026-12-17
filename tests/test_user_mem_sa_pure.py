@@ -195,6 +195,20 @@ class TestUserMemory(unittest.TestCase):
         self.assertIn("王五", contents)
         self.assertNotIn("滑雪", contents)  # 假设句被跳过
 
+    def test_rule_extract_skips_questions(self):
+        # 多问句同段时，句末 ？ 不能因切分丢失而被当成事实入库
+        msgs = [{"role": "user", "content": "我叫什么？职业是什么？最喜欢的数据库是什么？"}]
+        self.assertEqual(rule_extract(msgs), [])
+        # 无问号但含疑问词的句子同样跳过
+        self.assertEqual(rule_extract([{"role": "user", "content": "我叫什么"}]), [])
+
+    def test_rule_extract_stops_at_fullwidth_comma(self):
+        msgs = [{"role": "user", "content": "我叫林小满，职业是后端工程师，最喜欢的数据库是 PostgreSQL。"}]
+        facts = rule_extract(msgs)
+        self.assertTrue(facts)
+        self.assertEqual(facts[0]["content"], "我叫林小满")
+        self.assertNotIn("，", facts[0]["content"])
+
     def test_pii_redacted_before_store(self):
         m = self.store.add_memory("u", "我的手机是 13800138000", kind="profile")
         self.assertIsNotNone(m)

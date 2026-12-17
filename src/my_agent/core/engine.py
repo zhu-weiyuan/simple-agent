@@ -682,6 +682,22 @@ class QueryEngine:
         if self._simple_agent_loop is not None:
             self._simple_agent_loop.set_llm_functions(call_fn=self._llm_call_fn, stream_fn=astream_fn)
 
+    def _session_system_prompt(self, session: SessionState) -> str:
+        """取会话当前的 system 消息作为 DSH 系统提示词。
+
+        会话 system 消息可能已被会话管理器/长期记忆注入更新
+        （如 compose_system_prompt(..., user_background=...)）。DSH 路径此前直接
+        使用 engine.system_prompt_base，导致用户背景长期记忆永远进不了模型。
+        """
+        try:
+            sys_msg = getattr(session, "system_message", None)
+            content = getattr(sys_msg, "content", "") if sys_msg is not None else ""
+            if isinstance(content, str) and content.strip():
+                return content
+        except Exception:  # noqa: BLE001
+            pass
+        return self.system_prompt_base
+
     def _ensure_simple_agent_loop(self, session: SessionState, max_tool_calls: int = 200) -> "SimpleAgentLoop":
         """获取或创建 SimpleAgentLoop 实例"""
         # DSH 的 inbox/phase/session 是一次活动的运行状态，不能跨 HTTP
@@ -692,7 +708,7 @@ class QueryEngine:
         # sessions overwrite each other's phase, inbox and event listeners.
         loop = create_simple_agent_loop(
             engine=self,
-            system_prompt=self.system_prompt_base,
+            system_prompt=self._session_system_prompt(session),
             session_state=session,
             max_tool_calls=max_tool_calls,
             checkpoint_path=None,

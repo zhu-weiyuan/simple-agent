@@ -892,6 +892,11 @@ async def _periodic_persistence_loop(stop: asyncio.Event, interval: int = 60) ->
                 logger.debug("periodic persistence: persisted %d sessions", persisted)
         except Exception as e:  # noqa: BLE001
             logger.warning("periodic persistence failed: %s", e)
+        # 工具调用审计也随周期刷盘，避免进程被强杀时内存缓冲里的记录丢失
+        try:
+            await asyncio.to_thread(tool_call_recorder.flush_to_sqlite)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("periodic tool_call flush failed: %s", e)
 
 
 async def _alert_loop():
@@ -1592,18 +1597,20 @@ async def chat(request: Request, req: ChatRequest):
                         user_memory.build_background_block, user_id, safe_message),
                     timeout=MEMORY_RECALL_TIMEOUT_SECONDS,
                 )
-                if background:
-                    session.update_system(
-                        compose_system_prompt(SYSTEM_PROMPT, user_background=background))
+                # 每轮都重写 system：拿到背景就带上，没有背景也要清掉上一轮残留的背景。
+                session.update_system(
+                    compose_system_prompt(SYSTEM_PROMPT, user_background=background or ""))
             except asyncio.TimeoutError:
                 obs_metrics.increment_counter("user_memory_recall_timeouts")
                 logger.warning(
                     "user memory recall timed out after %.1fs; continuing without memory",
                     MEMORY_RECALL_TIMEOUT_SECONDS,
                 )
+                session.update_system(compose_system_prompt(SYSTEM_PROMPT))
             except Exception as e:  # noqa: BLE001
                 obs_metrics.increment_counter("user_memory_recall_failures")
                 logger.warning("user memory recall failed; continuing without memory: %s", e)
+                session.update_system(compose_system_prompt(SYSTEM_PROMPT))
 
         ctx = QueryContext(
             request_id=_request_id_var.get(),

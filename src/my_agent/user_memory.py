@@ -42,6 +42,12 @@ _HYPOTHESIS_MARKERS = (
     "suppose", "what if", "not sure", "unsure",
 )
 
+# 疑问词标记 — 疑问句不能当作用户事实入库（例如 "我叫什么？"）
+_QUESTION_MARKERS = (
+    "什么", "啥", "哪个", "哪些", "哪里", "哪儿", "谁", "怎么", "怎样", "多少",
+    "为什么", "是否", "是不是", "有没有", "吗", "呢",
+)
+
 # 简单 PII 正则 (与 security.pii_redactor 对齐, 但本模块自持以免耦合)
 _PII_PATTERNS = {
     "id_card": (re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)"), lambda s: s[:6] + "*" * 9 + s[-4:]),
@@ -73,7 +79,9 @@ def is_hypothesis(sentence: str) -> bool:
     if s.endswith(("?", "？")):
         return True
     low = s.lower()
-    return any(marker in low for marker in _HYPOTHESIS_MARKERS)
+    if any(marker in low for marker in _HYPOTHESIS_MARKERS):
+        return True
+    return any(marker in s for marker in _QUESTION_MARKERS)
 
 
 # ── embedding ────────────────────────────────────────────────
@@ -158,12 +166,12 @@ def message_range_key(user_id: str, messages: Sequence[Dict[str, Any]]) -> str:
 # ── 规则降级提炼 ─────────────────────────────────────────────
 # "我叫X" / "我是X" / "我的名字是X" / "我喜欢X" / "我在X工作" 等稳定陈述
 _RULE_PATTERNS = [
-    (re.compile(r"(?:我叫|我的名字(?:是|叫)|我是)\s*([^\s,。,.!！?？的]{1,20})"), "profile", 0.8),
-    (re.compile(r"我(?:的)?(?:邮箱|邮件|email)(?:是|为)?\s*([^\s,。,.!！?？]{3,60})", re.I), "profile", 0.7),
-    (re.compile(r"我(?:喜欢|爱好|偏好|喜爱)\s*([^,。,.!！?？]{1,40})"), "preference", 0.6),
-    (re.compile(r"我(?:不喜欢|讨厌|不想)\s*([^,。,.!！?？]{1,40})"), "preference", 0.6),
-    (re.compile(r"我(?:在|于)\s*([^,。,.!！?？]{1,30})\s*(?:工作|上班|上学|学习)"), "profile", 0.7),
-    (re.compile(r"我(?:住在|来自|在)\s*([^,。,.!！?？]{1,30})", ), "profile", 0.5),
+    (re.compile(r"(?:我叫|我的名字(?:是|叫)|我是)\s*([^\s，,。.!！?？的]{1,20})"), "profile", 0.8),
+    (re.compile(r"我(?:的)?(?:邮箱|邮件|email)(?:是|为)?\s*([^\s，,。.!！?？]{3,60})", re.I), "profile", 0.7),
+    (re.compile(r"我(?:喜欢|爱好|偏好|喜爱)\s*([^\s，,。.!！?？]{1,40})"), "preference", 0.6),
+    (re.compile(r"我(?:不喜欢|讨厌|不想)\s*([^\s，,。.!！?？]{1,40})"), "preference", 0.6),
+    (re.compile(r"我(?:在|于)\s*([^\s，,。.!！?？]{1,30})\s*(?:工作|上班|上学|学习)"), "profile", 0.7),
+    (re.compile(r"我(?:住在|来自|在)\s*([^\s，,。.!！?？]{1,30})", ), "profile", 0.5),
 ]
 
 
@@ -175,8 +183,8 @@ def rule_extract(messages: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if m.get("role") != "user":
             continue
         text = str(m.get("content", "") or "")
-        # 逐句切分, 假设句丢弃
-        for sentence in re.split(r"[。.!！?？\n]", text):
+        # 逐句切分（保留句末标点，否则疑问句的 ？ 会丢失）, 假设/疑问句丢弃
+        for sentence in re.findall(r"[^。.!！?？\n]+[。.!！?？]?", text):
             s = sentence.strip()
             if not s or is_hypothesis(s):
                 continue
