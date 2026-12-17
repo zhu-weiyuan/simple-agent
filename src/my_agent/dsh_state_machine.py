@@ -226,11 +226,57 @@ class Session:
 
     @staticmethod
     def _normalize_message(msg: Any) -> Dict[str, Any]:
-        if isinstance(msg, dict):
-            return msg
         if hasattr(msg, "to_openai"):
-            return msg.to_openai()
+            msg = msg.to_openai()
+        if isinstance(msg, dict):
+            return Session._sanitize_openai_message(msg)
         return {"role": "user", "content": str(msg)}
+
+    @staticmethod
+    def _stringify_arguments(arguments: Any) -> str:
+        """OpenAI 协议要求 function.arguments 是 JSON 字符串，不是 dict。"""
+        if isinstance(arguments, str):
+            return arguments
+        try:
+            return json.dumps(arguments if arguments is not None else {},
+                              ensure_ascii=False)
+        except (TypeError, ValueError):
+            return "{}"
+
+    @staticmethod
+    def _sanitize_openai_message(msg: Dict[str, Any]) -> Dict[str, Any]:
+        """出站消息的最后一道清洗：只保留 OpenAI Chat Completions 标准字段。
+
+        内部会话事件里带有 visibility/metadata 等私有字段，且流式解析得到的
+        tool_calls.arguments 是 dict；直接透传给网关（如商汤）会触发
+        400 invalid arguments。这里统一投影为线协议格式。
+        """
+        role = msg.get("role", "user")
+        out: Dict[str, Any] = {"role": role}
+        content = msg.get("content")
+        if content is None or isinstance(content, str):
+            out["content"] = content
+        else:
+            out["content"] = json.dumps(content, ensure_ascii=False)
+        tool_calls = msg.get("tool_calls")
+        if role == "assistant" and tool_calls:
+            clean_calls = []
+            for i, tc in enumerate(tool_calls):
+                tc = tc or {}
+                fn = tc.get("function") or {}
+                clean_calls.append({
+                    "id": tc.get("id") or f"call_{i}",
+                    "type": "function",
+                    "function": {
+                        "name": fn.get("name", ""),
+                        "arguments": Session._stringify_arguments(
+                            fn.get("arguments", "{}")),
+                    },
+                })
+            out["tool_calls"] = clean_calls
+        if role == "tool" and msg.get("tool_call_id"):
+            out["tool_call_id"] = msg["tool_call_id"]
+        return out
 
     def snapshot(self) -> Dict[str, Any]:
         return {
@@ -703,7 +749,9 @@ class AgentLoop:
                         "type": "function",
                         "function": {
                             "name": tc.get("name", ""),
-                            "arguments": tc.get("arguments", "{}"),
+                            # 流式解析出的 arguments 是 dict，必须序列化为 JSON 字符串
+                            "arguments": Session._stringify_arguments(
+                                tc.get("arguments", "{}")),
                         }
                     }
                     for i, tc in enumerate(tool_calls)
