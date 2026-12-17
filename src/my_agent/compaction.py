@@ -341,6 +341,36 @@ class CompactionEngine:
 
         return system_prompt, tools or [], region_messages
 
+    @staticmethod
+    def _extract_content(response: Any) -> str:
+        """从 OpenAI 风格响应（对象或 dict）中取出 assistant 文本。
+
+        此前该方法被调用却从未定义，AttributeError 被静默吞掉，
+        导致 LLM 结构化摘要永远失败、每次都退回有损的规则摘要。
+        """
+        if response is None:
+            return ""
+        if isinstance(response, str):
+            return response
+        if isinstance(response, dict):
+            choices = response.get("choices") or []
+            first = choices[0] if choices else {}
+            msg = first.get("message", {}) if isinstance(first, dict) else {}
+            content = msg.get("content") if isinstance(msg, dict) else None
+            return str(content or "")
+        choices = getattr(response, "choices", None) or []
+        if choices:
+            first = choices[0]
+            msg = getattr(first, "message", None)
+            if isinstance(first, dict):
+                msg = first.get("message")
+            if isinstance(msg, dict):
+                content = msg.get("content")
+            else:
+                content = getattr(msg, "content", None)
+            return str(content or "")
+        return str(getattr(response, "content", "") or "")
+
     def _summarize_with_llm(
         self,
         system_prompt: Optional[str],
@@ -376,8 +406,9 @@ class CompactionEngine:
                 # 同步调用
                 response = self.engine._llm_call_fn(messages, tools)
                 # 解析 response
-                content = self._extract_content(response)
-                return content
+                content = self._extract_content(response).strip()
+                if content:
+                    return content
         except Exception as e:
             # LLM 调用失败（超时、连接错误等），静默回退
             pass
