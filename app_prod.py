@@ -205,8 +205,19 @@ def auth_required(func):
                     (a for a in list(args) + list(kwargs.values())
                      if isinstance(a, Request)), None)
             provided = request.headers.get("X-API-Key") if request is not None else None
-            if provided not in api_keys:
-                raise HTTPException(status_code=401, detail="Invalid or missing API key")
+            if provided in api_keys:
+                return await func(*args, **kwargs)
+            # 网页端登录拿到的是 Bearer JWT，不会额外保存 X-API-Key；
+            # 有效 JWT 应与 X-API-Key 等价放行，否则 /api/chat 会误报 401。
+            auth_header = request.headers.get("Authorization", "") if request is not None else ""
+            if auth_header.lower().startswith("bearer "):
+                try:
+                    claims = auth_mod.decode_token(auth_header[7:].strip())
+                    if claims.get("sub"):
+                        return await func(*args, **kwargs)
+                except Exception:  # noqa: BLE001
+                    pass
+            raise HTTPException(status_code=401, detail="Invalid or missing API key")
         # API_KEYS 为空时此处直接放行（dev 兜底），生产请勿保持空值。
         return await func(*args, **kwargs)
     return wrapper

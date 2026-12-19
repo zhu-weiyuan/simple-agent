@@ -85,3 +85,27 @@ def test_bypass_on_production_accepts_valid_key(decorated, monkeypatch):
     monkeypatch.setenv("API_KEYS", "secret-key")
     result = _run(decorated, request=_req({"X-API-Key": "secret-key"}))
     assert result == "ok"
+
+
+def test_bypass_off_with_api_keys_accepts_valid_jwt(decorated, monkeypatch):
+    """网页登录拿到的 Bearer JWT 应与 X-API-Key 等价放行。"""
+    from my_agent import auth as auth_mod
+
+    monkeypatch.setenv("DEV_AUTH_BYPASS", "0")
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("API_KEYS", "secret-key")
+    token = auth_mod.issue_token("u-web", username="zwy")
+    result = _run(decorated, request=_req({"Authorization": f"Bearer {token}"}))
+    assert result == "ok"
+
+
+def test_bypass_off_with_api_keys_rejects_invalid_jwt(decorated, monkeypatch):
+    """伪造/损坏的 Bearer JWT 仍然 401。"""
+    monkeypatch.setenv("DEV_AUTH_BYPASS", "0")
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("API_KEYS", "secret-key")
+    with pytest.raises(HTTPException) as exc:
+        _run(decorated, request=_req({"Authorization": "Bearer not-a-valid-token"}))
+    assert exc.value.status_code == 401
