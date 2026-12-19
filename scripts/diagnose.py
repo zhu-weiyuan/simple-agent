@@ -533,15 +533,6 @@ def check_http(server: str) -> None:
             fail(g, "POST /api/chat (SSE)", "未收到任何 data: 帧", "检查 StreamingResponse / 反代是否缓冲了 SSE")
     except Exception as exc:
         fail(g, "POST /api/chat (SSE)", f"{type(exc).__name__}: {exc}")
-    # POST /api/intent（无 LLM 的关键词分类）
-    try:
-        status, body = _http_post_json(base + "/api/intent", {"message": "你好"}, _auth_headers(), timeout=10.0)
-        if status == 200 and isinstance(body, dict) and body.get("intent"):
-            ok(g, "POST /api/intent", f"200 intent={body['intent']}")
-        else:
-            fail(g, "POST /api/intent", f"HTTP {status}: {str(body)[:100]}")
-    except Exception as exc:
-        fail(g, "POST /api/intent", f"{type(exc).__name__}: {exc}")
     # POST /api/sentiment（外围模块，501 视为可接受）
     try:
         status, body = _http_post_json(base + "/api/sentiment", {"text": "很好", "session_id": "diag"}, _auth_headers(), timeout=10.0)

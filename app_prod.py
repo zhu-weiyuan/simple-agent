@@ -2462,45 +2462,6 @@ async def security_scan(req: SecurityRequest):
     }
 
 
-@app.post("/api/intent")
-async def classify_intent(req: ChatRequest):
-    """关键词意图分类 (无 LLM 调用)。使用更精确的匹配避免单字误判。"""
-    if not req.message.strip():
-        raise HTTPException(400, "Empty message")
-    text = req.message.lower()
-
-    # 改进的意图关键词 — 移除单字如"好"、"什么"、"请"等减少误判
-    intents = {
-        "greeting": ["你好", "hello", "hi", "hey", "在吗", "早上好", "晚上好", "下午好", "早安", "晚安"],
-        "question": ["怎么", "怎样", "为什么", "如何", "请问", "哪里", "who", "what", "how", "why"],
-        "command": ["帮我", "给我", "执行", "run", "execute", "do this", "生成", "创建"],
-        "feedback": ["谢谢", "感谢", "不错", "满意", "thanks", "good", "great", "很棒", "很好"],
-        "complaint": ["投诉", "不好用", "出错了", "垃圾", "bug", "问题", "error", "broken", "报错"],
-    }
-    scores = {intent: s for intent, kws in intents.items()
-              if (s := sum(1 for kw in kws if kw in text)) > 0}
-    if scores:
-        top_intent = max(scores, key=scores.get)
-        confidence = min(0.95, 0.5 + scores[top_intent] * 0.15)
-        max_score = max(scores.values())
-    else:
-        top_intent, confidence, max_score = "general", 0.3, 1
-    suggestions = {
-        "greeting": ["有什么可以帮你的？", "想聊点什么？", "需要查询什么信息?"],
-        "question": ["能详细说明一下吗？", "还有其他问题吗？", "需要我查资料吗?"],
-        "command": ["确认执行？", "需要更多参数？", "要查看结果吗?"],
-        "feedback": ["还有什么需要帮助的？", "有其他问题吗？", "感谢反馈!"],
-        "complaint": ["能详细描述问题吗？", "什么时间出现的？", "有错误截图吗?"],
-        "general": ["请详细描述您的需求", "需要什么帮助?"],
-    }
-    return {
-        "intent": top_intent,
-        "confidence": round(confidence, 2),
-        "all_scores": {k: round(v / max_score, 2) for k, v in scores.items()},
-        "suggestions": suggestions.get(top_intent, []),
-    }
-
-
 @app.post("/api/sentiment")
 async def sentiment(req: SentimentRequest):
     if sentiment_analyze is None:

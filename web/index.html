@@ -604,93 +604,6 @@
     transform: translateY(-1px);
   }
 
-  /* ── Intent Panel ───────────────────────── */
-  .intent-panel {
-    position: fixed;
-    right: 20px;
-    top: 72px;
-    width: 260px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 16px;
-    font-size: 12px;
-    color: var(--text-dim);
-    z-index: 40;
-    box-shadow: var(--shadow);
-    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-  }
-
-  .intent-panel.hidden {
-    opacity: 0;
-    pointer-events: none;
-    transform: translateX(20px);
-  }
-
-  .intent-panel h3 {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text);
-    margin-bottom: 12px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .intent-panel h3 button {
-    background: none;
-    border: none;
-    color: var(--text-muted);
-    cursor: pointer;
-    font-size: 14px;
-    padding: 2px;
-    transition: color var(--transition);
-  }
-  .intent-panel h3 button:hover { color: var(--text); }
-
-  .intent-bar {
-    height: 6px;
-    background: var(--border);
-    border-radius: 3px;
-    overflow: hidden;
-    margin-top: 6px;
-  }
-
-  .intent-bar-fill {
-    height: 100%;
-    border-radius: 3px;
-    transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1);
-  }
-
-  .intent-row {
-    display: flex;
-    justify-content: space-between;
-    margin-top: 8px;
-    font-size: 11px;
-  }
-
-  .intent-label { color: var(--text); font-weight: 500; }
-  .intent-value { color: var(--accent-light); font-family: 'JetBrains Mono', monospace; }
-
-  .intent-suggestions {
-    margin-top: 10px;
-    padding-top: 10px;
-    border-top: 1px solid var(--border);
-  }
-
-  .intent-suggestions b {
-    font-size: 11px;
-    color: var(--text-muted);
-    display: block;
-    margin-bottom: 4px;
-  }
-
-  .intent-suggestions p {
-    font-size: 11px;
-    color: var(--text-dim);
-    margin: 2px 0;
-  }
-
   /* ── Welcome State ──────────────────────── */
   .welcome {
     display: flex;
@@ -994,7 +907,6 @@
   /* ── Responsive ─────────────────────────── */
   @media (max-width: 768px) {
     .msg-row { max-width: 90%; }
-    .intent-panel { display: none; }
     .quick-actions { padding: 8px 16px; }
     #input-area { padding: 12px 16px 16px; }
     header { padding: 12px 16px; }
@@ -1070,7 +982,6 @@
       <span class="status-dot"></span>
       <span id="status-text">在线</span>
     </div>
-    <button class="header-btn" onclick="analyzeIntent(input.value)" title="分析意图">🔍 意图</button>
     <button class="header-btn" onclick="fetchHealth()" title="系统状态">💓 状态</button>
     <button class="header-btn" onclick="exportSession()" title="导出会话">📥</button>
     <button class="header-btn" onclick="clearChat()" title="清空对话">🗑️</button>
@@ -1100,11 +1011,6 @@
   <span id="emotionIcon">😐</span>
   <span id="emotionLabel">neutral</span>
   <div class="emotion-intensity"><div class="emotion-fill" id="emotionFill"></div></div>
-</div>
-
-<div class="intent-panel hidden" id="intentPanel">
-  <h3>🔍 意图分析 <button onclick="toggleIntentPanel()">✕</button></h3>
-  <div id="intentContent">等待输入...</div>
 </div>
 
 <div class="quick-actions">
@@ -1444,65 +1350,6 @@ window.addEventListener('DOMContentLoaded', function() {
   try { applyLang(currentLang); } catch (e) { console.warn('applyLang skipped', e); }
 });
 
-// ── Intent Panel ───────────────────────────────
-function toggleIntentPanel() {
-  document.getElementById('intentPanel').classList.toggle('hidden');
-}
-
-async function analyzeIntent(text) {
-  if (!text || !text.trim()) {
-    addMsg('system', '⚠️ 请先输入要分析的内容');
-    return;
-  }
-  const panel = document.getElementById('intentPanel');
-  const content = document.getElementById('intentContent');
-  panel.classList.remove('hidden');
-  content.innerHTML = '<span style="color:var(--text-muted)">分析中...</span>';
-
-  try {
-    const resp = await apiFetch('/api/intent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text.trim() }),
-    });
-    const data = await resp.json();
-
-    const intentEmoji = {
-      greeting: '👋', question: '❓', command: '⚡',
-      feedback: '💬', complaint: '😤', general: '💭'
-    };
-    const emoji = intentEmoji[data.intent] || '💭';
-    const confPercent = Math.round((data.confidence || 0) * 100);
-
-    let html = `
-      <div class="intent-row">
-        <span class="intent-label">${emoji} ${data.intent}</span>
-        <span class="intent-value">${confPercent}%</span>
-      </div>
-      <div class="intent-bar"><div class="intent-bar-fill" style="width:${confPercent}%;background:var(--accent)"></div></div>
-    `;
-
-    if (data.all_scores) {
-      for (const [k, v] of Object.entries(data.all_scores)) {
-        if (k === data.intent) continue;
-        const pct = Math.round(v * 100);
-        const em = intentEmoji[k] || '•';
-        html += `<div class="intent-row"><span>${em} ${k}</span><span style="color:var(--text-muted)">${pct}%</span></div>`;
-      }
-    }
-
-    if (data.suggestions && data.suggestions.length) {
-      html += '<div class="intent-suggestions"><b>建议回复:</b>';
-      data.suggestions.slice(0, 2).forEach(s => { html += `<p>• ${s}</p>`; });
-      html += '</div>';
-    }
-
-    content.innerHTML = html;
-  } catch(e) {
-    content.innerHTML = `<span style="color:var(--red)">分析失败: ${e.message}</span>`;
-  }
-}
-
 // ── Health ──────────────────────────────────────
 async function fetchHealth() {
   try {
@@ -1748,8 +1595,6 @@ async function sendMessage(forceText) {
   let returnedSid = null;
   let requestFinished = false;
 
-  // Auto-analyze intent + emotion
-  analyzeIntent(text).catch(() => {});
   analyzeEmotion(text).catch(() => {});
 
   // Defined outside the try block so the finally clause can always clear timers,
