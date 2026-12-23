@@ -84,7 +84,7 @@ from my_agent.gateway import (
 from my_agent.router import RouteRule, RoutingPriority, RuleBasedRouter
 from my_agent.observability import get_metrics as get_obs_metrics, get_alerts
 from my_agent.metrics import record_request as record_http_request
-from my_agent.idempotency import IdempotencyStore
+from my_agent.idempotency import IdempotencyStore, create_idempotency_store
 from my_agent.artifact_store import ArtifactStore
 from my_agent.session_events import SessionEventLog
 from my_agent.jobs import JobManager
@@ -354,9 +354,12 @@ alert_service = get_alerts()
 alert_service.add_rule("high_latency", "request_latency", threshold=5000)
 
 _sqlite_store = SqliteConversationStore(DB_PATH)
-idempotency_store = IdempotencyStore(
+idempotency_store = create_idempotency_store(
     DB_PATH,
     pending_ttl_seconds=float(os.environ.get("IDEMPOTENCY_PENDING_TTL", "300")),
+    completed_ttl_seconds=float(os.environ.get("IDEMPOTENCY_COMPLETED_TTL", "86400")),
+    backend=os.environ.get("IDEMPOTENCY_BACKEND") or "redis",
+    redis_url=(os.environ.get("REDIS_URL") or "redis://127.0.0.1:6379/0"),
 )
 # SessionManager 的系统提示词也经保密加固组装 (恢复/新建会话时领头 system 消息
 # 即带保密指令), 与 engine 组装保持一致。
