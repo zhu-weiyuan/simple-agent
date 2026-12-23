@@ -79,6 +79,9 @@ class CompactionConfig:
     threshold_ratio: float = 0.8
     # 保留尾部比例：保留最近对话的 token 比例
     retain_ratio: float = 0.16
+    # 保留开头完整对话轮数作为稳定前缀（0 表示不保留）
+    # 仅保留以 assistant 最终回复结尾、不会拆散 tool_call/tool_result 的完整轮次。
+    head_turns: int = 1
     # 绝对保留 token 数（优先于 retain_ratio）
     retain_tokens: Optional[int] = None
     # 摘要模型配置
@@ -215,6 +218,39 @@ class CompactionEngine:
             ratio=total_tokens / context_window if context_window > 0 else 0.0,
         )
 
+    def _select_head_end(self, messages: List[Message]) -> int:
+        """返回保留在开头作为稳定前缀的最后一个消息下标。
+
+        只保留完整且对 chat template 安全的轮次：从 user 开始，以不带
+        tool_calls 的 assistant 最终回复结束。这样 ``system + head`` 在多次
+        压缩之间保持不变，可复用推理前缀 KV Cache；不完整或损坏的首轮
+        （例如孤立 tool result）不保留，避免破坏消息交替结构。
+        """
+        head_turns = max(0, int(getattr(self.config, "head_turns", 0) or 0))
+        if head_turns <= 0 or len(messages) <= 2:
+            return 0
+        if messages[1].role != Role.USER:
+            return 0
+
+        idx = 1
+        preserved = 0
+        while idx < len(messages) and preserved < head_turns:
+            if messages[idx].role != Role.USER:
+                return 0
+            turn_start = idx
+            next_idx = idx + 1
+            while next_idx < len(messages) and messages[next_idx].role != Role.USER:
+                next_idx += 1
+            turn_end = next_idx - 1
+            last = messages[turn_end]
+            if turn_end < turn_start or last.role != Role.ASSISTANT or last.tool_calls:
+                return 0
+            preserved += 1
+            idx = next_idx
+            if preserved == head_turns:
+                return turn_end
+        return 0
+
     def _select_compactable_range(
         self,
         session: SessionState,
@@ -292,9 +328,12 @@ class CompactionEngine:
         if keep_from_idx <= 0 or keep_from_idx >= len(non_system):
             return None
 
-        # 转换为 messages 中的索引
-        start_idx = 1  # 跳过 system
+        # 转换为 messages 中的索引：保留 system + 开头 head，压缩中间区域
+        head_end = self._select_head_end(messages)
+        start_idx = head_end + 1
         end_idx = non_system[keep_from_idx - 1][0]
+        if start_idx > end_idx:
+            return None
         shadowed_seqs = list(range(start_idx, end_idx + 1))
 
         # 计算 shadowed token count
