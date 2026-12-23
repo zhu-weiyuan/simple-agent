@@ -1082,6 +1082,11 @@ function loadAuth() {
     const raw = localStorage.getItem(AUTH_KEY);
     auth = raw ? JSON.parse(raw) : null;
   } catch(e) { auth = null; }
+  // 旧版本只保存 user_id，不保存 JWT；后端开启 API_KEYS 后这种缓存会导致 /api/chat 401。
+  if (!auth || !auth.user_id || !auth.token) {
+    auth = null;
+    localStorage.removeItem(AUTH_KEY);
+  }
   return auth;
 }
 function saveAuth(a) {
@@ -1095,13 +1100,24 @@ function clearAuth() {
 }
 
 // 统一请求封装: 自动注入身份头 (所有 /api 调用都走它)
-function apiFetch(url, opts = {}) {
+async function apiFetch(url, opts = {}) {
   const o = { ...opts };
   const headers = new Headers(o.headers || {});
   if (auth && auth.user_id) headers.set('X-User-Id', auth.user_id);
   if (auth && auth.token) headers.set('Authorization', 'Bearer ' + auth.token);
   o.headers = headers;
-  return fetch(url, o);
+  const resp = await fetch(url, o);
+  if (resp.status === 401) {
+    // 登录态过期/令牌无效时回到登录页，避免继续用失效身份重试。
+    clearAuth();
+    const badge = document.getElementById('userBadge');
+    if (badge) badge.style.display = 'none';
+    const overlay = document.getElementById('authOverlay');
+    if (overlay) overlay.classList.remove('hidden');
+    const username = document.getElementById('authUsername');
+    if (username) username.focus();
+  }
+  return resp;
 }
 
 function setSessionId(sid) {
@@ -2058,7 +2074,7 @@ document.getElementById('authForm').addEventListener('submit', (e) => {
 (async function initApp() {
   checkHealthStatus();
   loadAuth();
-  if (auth && auth.user_id) {
+  if (auth && auth.user_id && auth.token) {
     document.getElementById('authOverlay').classList.add('hidden');
     renderUserBadge();
     await bootstrapSessions();
