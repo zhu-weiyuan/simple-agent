@@ -36,6 +36,7 @@ v2.0 架构（融合最新 Agent 框架最佳实践）:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -1008,23 +1009,41 @@ class SimpleAgent:
             except Exception as exc:  # noqa: BLE001 - closing one peer must not leak others
                 self._debug(f"停止 MCP 客户端失败: {exc}")
 
+    async def compact_session_async(self, session: Optional[SessionState] = None) -> Optional[Any]:
+        """异步手动压缩：按 DSH 语义包在 IDLE→MAINTENANCE→IDLE 中执行。"""
+        sess = session or self.engine.session
+
+        def _job(signal: Any) -> Optional[Any]:
+            if signal is not None:
+                signal.throw_if_aborted()
+            result = self.engine.compact_session(sess)
+            if signal is not None:
+                signal.throw_if_aborted()
+            if result and hasattr(self, "_dsh_loop"):
+                self._dsh_loop.save_checkpoint()
+            return result
+
+        if hasattr(self, "_dsh_loop"):
+            return await self._dsh_loop.run_maintenance(_job)
+        return _job(None)
+
     def compact_session(self, session: Optional[SessionState] = None) -> Optional[Any]:
         """手动触发当前会话的上下文压缩（DSH-style 结构化摘要）。
 
         返回压缩结果，包含 compaction_id, shadowed_token_count, checkpoint_token_count 等。
         如果未触发压缩（token 未达阈值），返回 None。
 
-        Args:
-            session: 可选，指定要压缩的会话。默认使用当前 agent 会话。
+        压缩作为维护任务执行，只允许在 Agent 空闲时从 MAINTENANCE 运行；
+        在已有事件循环中请改用 ``await compact_session_async()``。
         """
-        sess = session or self.engine.session
-        result = self.engine.compact_session(sess)
-
-        # 同步 SimpleAgentLoop 的检查点
-        if result and hasattr(self, '_dsh_loop'):
-            self._dsh_loop.save_checkpoint()
-
-        return result
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self.compact_session_async(session))
+        raise RuntimeError(
+            "compact_session() cannot run inside an active event loop; "
+            "use `await compact_session_async()` instead"
+        )
 
 
     def save_checkpoint(self) -> Optional[Dict[str, Any]]:

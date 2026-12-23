@@ -389,7 +389,11 @@ class SimpleAgentLoop:
     
     def get_session_snapshot(self) -> Dict[str, Any]:
         return self._dsh_loop.session.snapshot()
-    
+
+    async def run_maintenance(self, job: Callable[[Any], Any]) -> Any:
+        """Run an exclusive IDLE -> MAINTENANCE -> IDLE job on the DSH loop."""
+        return await self._dsh_loop.run_maintenance(job)
+
     @property
     def dsh_loop(self) -> DSHAgentLoop:
         return self._dsh_loop

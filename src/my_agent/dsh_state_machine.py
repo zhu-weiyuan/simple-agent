@@ -408,6 +408,27 @@ class AgentLoop:
         if status != previous_status:
             self._emit_status(status)
 
+    def _send(self, message: Any, target: InboxPosition, wakeup: bool) -> None:
+        """DSH send(): classify wake-before-insert and reroute aborted wakes.
+
+        A message arriving while the current activity is being aborted must not
+        be lost in the dying turn/step; it belongs to the next turn and latches
+        a replay wake once the driver finishes unwinding.
+        """
+        phase = self._phase
+        waking_after_abort = bool(
+            wakeup
+            and phase.kind != PhaseKind.IDLE
+            and phase.abort is not None
+            and phase.abort.aborted
+        )
+        resolved_target = InboxPosition.NEXT_TURN if waking_after_abort else target
+        self._inbox.splice(resolved_target, 0, 0, [
+            InboxMessage(content=message, position=resolved_target)
+        ])
+        if wakeup:
+            self._wake_driver(waking_after_abort)
+
     def followup(self, message: Any) -> None:
         self._tool_call_count = 0
         self._step_count = 0
@@ -425,10 +446,7 @@ class AgentLoop:
             }
         else:
             self._exploration_state = None
-        self._inbox.splice(InboxPosition.NEXT_TURN, 0, 0, [
-            InboxMessage(content=message, position=InboxPosition.NEXT_TURN)
-        ])
-        self._wake_driver()
+        self._send(message, InboxPosition.NEXT_TURN, True)
 
     @staticmethod
     def _is_broad_exploration_request(message: str) -> bool:
@@ -465,28 +483,28 @@ class AgentLoop:
         )
 
     def steer(self, message: Any) -> None:
-        self._inbox.splice(InboxPosition.NEXT_STEP, 0, 0, [
-            InboxMessage(content=message, position=InboxPosition.NEXT_STEP)
-        ])
-        self._wake_driver()
+        self._send(message, InboxPosition.NEXT_STEP, True)
 
     def inject(self, message: Any) -> None:
-        self._inbox.splice(InboxPosition.NEXT_STEP, 0, 0, [
-            InboxMessage(content=message, position=InboxPosition.NEXT_STEP)
-        ])
+        self._send(message, InboxPosition.NEXT_STEP, False)
 
     def cancel(self, cause: Optional[BaseException] = None) -> None:
-        if self._phase.abort:
-            self._phase.abort.abort(cause or AbortError("cancelled"))
+        phase = self._phase
+        if phase.kind != PhaseKind.IDLE:
+            phase.wake_requested = False
         self._inbox.clear()
+        if phase.kind != PhaseKind.IDLE and phase.abort:
+            phase.abort.abort(cause or AbortError("cancelled"))
 
     def _wake_driver(self, wake_after_abort: bool = False) -> None:
-        if self._phase.kind != PhaseKind.IDLE:
-            if (self._phase.abort and self._phase.abort.aborted
-                    and self._phase.abort.reason is not None
-                    and not isinstance(self._phase.abort.reason, AbortError)
-                    and wake_after_abort):
-                self._phase.wake_requested = True
+        phase = self._phase
+        if phase.kind != PhaseKind.IDLE:
+            reason = phase.abort.reason if phase.abort else None
+            disposed = getattr(reason, "kind", None) == "disposed"
+            if not disposed and (
+                phase.kind == PhaseKind.MAINTENANCE or wake_after_abort
+            ):
+                phase.wake_requested = True
             return
 
         loop = asyncio.get_event_loop()
@@ -513,13 +531,17 @@ class AgentLoop:
             })
         finally:
             if self._phase.kind == PhaseKind.RUNNING:
+                # Capture the latch before replacing the RUNNING phase: the
+                # fresh IDLE phase has wake_requested=False and must not hide a
+                # wake that arrived while the driver was unwinding.
                 turn = self._phase.turn
+                wake_requested = self._phase.wake_requested
                 self._set_phase(Phase(
                     kind=PhaseKind.IDLE,
                     turn=turn,
                     step=0,
                 ))
-                if self._phase.wake_requested and self._inbox.has_pending:
+                if wake_requested and self._inbox.has_pending:
                     self._wake_driver()
             if not driver.done():
                 driver.set_result(None)
@@ -1813,20 +1835,33 @@ class AgentLoop:
             return False
 
     async def run_maintenance(self, job: Callable[[AbortSignal], Awaitable[Any]]) -> Any:
+        """Run an exclusive maintenance job with DSH wake/replay semantics.
+
+        Maintenance is only entered from IDLE, never preempts RUNNING.  The
+        activity future lets ``when_idle()`` wait for the job, and messages
+        arriving during maintenance latch ``wake_requested`` so the driver
+        opens a new turn as soon as maintenance releases the phase.
+        """
         if self._phase.kind != PhaseKind.IDLE:
             raise RuntimeError("agent already has active work")
 
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future = loop.create_future()
         maintenance = Phase(
             kind=PhaseKind.MAINTENANCE,
             abort=AbortController(),
             turn=self._phase.turn,
             step=0,
+            wake_requested=False,
         )
         self._set_phase(maintenance)
+        self._activity_done = done
         signal = maintenance.abort.signal
 
         try:
-            result = await job(signal)
+            result = job(signal)
+            if inspect.isawaitable(result):
+                result = await result
             return result
         finally:
             self._set_phase(Phase(
@@ -1836,6 +1871,8 @@ class AgentLoop:
             ))
             if maintenance.wake_requested and self._inbox.has_pending:
                 self._wake_driver()
+            if not done.done():
+                done.set_result(None)
 
     def run(self, user_input: str) -> str:
         loop = asyncio.new_event_loop()
