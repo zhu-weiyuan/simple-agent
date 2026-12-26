@@ -80,11 +80,13 @@ class SimpleAgentLoop:
             .max_parallel_tool_calls(engine.tool_concurrency)
             .checkpoint_path(checkpoint_path)
             .context_budget(
-                context_window=getattr(engine, "context_window", 131072),
-                target_ratio=float(getattr(engine, "context_target_ratio", 0.60)),
+                context_window=getattr(engine, "context_window", 262144),
+                target_ratio=float(getattr(engine, "context_target_ratio", 0.90)),
                 reserved_output_tokens=getattr(engine, "reserved_output_tokens", 8192),
                 safety_margin=getattr(engine, "context_safety_margin", 1024),
-                provider_input_ratio=float(getattr(engine, "provider_input_ratio", 0.50)),
+                provider_input_ratio=float(getattr(engine, "provider_input_ratio", 0.90)),
+                auto_compact_ratio=float(getattr(engine, "auto_compact_ratio", 0.70)),
+                compaction_retain_ratio=float(getattr(engine, "compaction_retain_ratio", 0.16)),
             )
             .build()
         )
@@ -163,7 +165,9 @@ class SimpleAgentLoop:
                 self._stream_queue.put_nowait({
                     "progress": "context:compacted",
                     "context": {
+                        "mode": data.get("mode", "trim"),
                         "dropped_messages": data.get("dropped_messages", 0),
+                        "summary_chars": data.get("summary_chars", 0),
                         "estimated_tokens": data.get("estimated_tokens", 0),
                         "budget": data.get("budget", 0),
                     },
@@ -280,6 +284,24 @@ class SimpleAgentLoop:
             fallback_reason=None,
         )
 
+    def cancel(self) -> None:
+        """Cancel the active DSH run (clears inbox and aborts current step)."""
+        self._dsh_loop.cancel()
+
+    # ── Active-run message injection ─────────────────────────
+    def enqueue_followup(self, message: str) -> None:
+        """Queue a normal NEXT_TURN message for an already-running DSH loop."""
+        self._session_state.append(Message.user(message))
+        self._dsh_loop.followup(message)
+
+    def steer(self, message: str) -> None:
+        """Insert a NEXT_STEP message when RUNNING; otherwise behave as followup."""
+        self._session_state.append(Message.user(message))
+        if self._dsh_loop.phase.kind == PhaseKind.RUNNING:
+            self._dsh_loop.steer(message)
+        else:
+            self._dsh_loop.followup(message)
+
     def run_stream(self, user_input: str) -> Generator[Dict[str, Any], None, None]:
         """同步流式（兼容接口）。"""
         loop = asyncio.new_event_loop()
@@ -380,11 +402,62 @@ class SimpleAgentLoop:
 
     def save_checkpoint(self) -> Optional[Dict[str, Any]]:
         return self._dsh_loop.save_checkpoint()
-    
+
+    def _rebuild_session_state_from_dsh(self) -> None:
+        """Rebuild SimpleAgent's message list after a DSH checkpoint restore.
+
+        Do not call ``_sync_session_to_dsh`` here: it clears the restored DSH
+        events and re-imports the stale pre-restore message list.  Instead,
+        project the restored session events (including synthetic interrupted
+        tool results) back to SessionState.
+        """
+        old = list(self._session_state.messages)
+        system_msgs = [
+            m for m in old if getattr(getattr(m, "role", None), "value", None) == "system"
+        ]
+        if not system_msgs:
+            system_msgs = [Message.system(self._system_prompt)]
+        rebuilt = []
+        for event in self._dsh_loop.session.events:
+            if event.type == SessionEventType.USER_MESSAGE.value:
+                msg_data = event.data.get("message", event.data) or {}
+                content = msg_data.get("content", "") if isinstance(msg_data, dict) else str(msg_data)
+                rebuilt.append(Message.user(content))
+            elif event.type == SessionEventType.ASSISTANT_MESSAGE.value:
+                msg_data = event.data.get("message", {}) or {}
+                if msg_data.get("role") != "assistant":
+                    continue
+                tool_calls = msg_data.get("tool_calls") or []
+                visibility = msg_data.get("visibility")
+                if visibility != "final" and not tool_calls:
+                    continue
+                tc_objs = []
+                for tc in tool_calls:
+                    func = tc.get("function", {}) or {}
+                    args = func.get("arguments", {})
+                    tc_objs.append(ToolCall(
+                        id=tc.get("id", f"call_{uuid.uuid4().hex[:8]}"),
+                        name=func.get("name", ""),
+                        arguments=args if isinstance(args, dict) else {},
+                    ))
+                rebuilt.append(Message.assistant(
+                    content=msg_data.get("content", "") if visibility == "final" else "",
+                    tool_calls=tc_objs or None,
+                ))
+            elif event.type == SessionEventType.TOOL_RESULT.value:
+                msg_data = event.data.get("message", {}) or {}
+                if msg_data.get("role") == "tool":
+                    rebuilt.append(Message.tool_result(
+                        tool_call_id=msg_data.get("tool_call_id", ""),
+                        content=msg_data.get("content", ""),
+                        is_error=event.data.get("is_error", False),
+                    ))
+        self._session_state.messages = system_msgs[:1] + rebuilt
+
     def restore_checkpoint(self, checkpoint: Dict[str, Any]) -> bool:
         ok = self._dsh_loop.restore_checkpoint(checkpoint)
         if ok:
-            self._sync_session_to_dsh()
+            self._rebuild_session_state_from_dsh()
         return ok
     
     def get_session_snapshot(self) -> Dict[str, Any]:

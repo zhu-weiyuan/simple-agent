@@ -107,8 +107,9 @@ def test_security_scan_detects_pii():
         assert "pii" in data or "safe" in data
 
 
-def test_sentiment_detects_emotion():
-    """POST /api/sentiment should return emotion analysis."""
+def test_sentiment_detects_emotion(monkeypatch):
+    """POST /api/sentiment should return emotion analysis when explicitly enabled."""
+    monkeypatch.setenv("SIMPLE_AGENT_ENABLE_SENTIMENT", "1")
     from fastapi.testclient import TestClient
     app = _get_app()
     with TestClient(app) as client:

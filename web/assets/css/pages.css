@@ -1,0 +1,55 @@
+/* Styles for observability dashboard and A2A pages (shared tokens.css). */
+
+.page-main { max-width: 1280px; margin: 0 auto; padding: 24px 22px 48px; }
+.page-title-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+.page-title-row h1 { margin: 0; font-size: 20px; }
+.page-subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
+
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 20px; }
+.kpi-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; }
+.kpi-card .kpi-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+.kpi-card .kpi-val { font-size: 26px; font-weight: 700; line-height: 1.25; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.kpi-card .kpi-sub { font-size: 12px; color: var(--subtle); margin-top: 4px; }
+
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; margin-bottom: 18px; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.panel-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+@media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+
+.table-wrap { overflow-x: auto; }
+table.data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.data-table th, table.data-table td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+table.data-table th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+table.data-table td.num, table.data-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+table.data-table tr:last-child td { border-bottom: none; }
+
+.toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.toolbar input, .toolbar select { padding: 7px 10px; font-size: 12.5px; }
+
+.spark-box { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+.spark-box svg { display: block; width: 100%; height: 120px; }
+.spark path { fill: none; stroke: var(--accent); stroke-width: 2; }
+.spark .area { fill: var(--accent); opacity: 0.12; stroke: none; }
+
+.tool-item { padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 12.5px; }
+.tool-item:last-child { border-bottom: none; }
+.tool-item-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.tool-item-desc { color: var(--muted); font-size: 12px; }
+.tool-item-meta { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 11.5px; color: var(--subtle); }
+
+pre.raw-block {
+  margin: 0; background: var(--code-bg); border: 1px solid var(--border);
+  border-radius: 10px; padding: 14px; max-height: 280px; overflow: auto;
+  font-size: 12px; color: var(--muted); white-space: pre-wrap; word-break: break-all;
+}
+.event-row { font-size: 12px; padding: 6px 0; border-bottom: 1px solid var(--border); display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+.event-row:last-child { border-bottom: none; }
+
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 14px; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.field input, .field select, .field textarea { width: 100%; background: var(--bg-elev); color: var(--text); }
+.field textarea { min-height: 96px; resize: vertical; }
+
+.notice-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; margin-top: 12px; color: var(--muted); }

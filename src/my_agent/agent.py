@@ -276,7 +276,7 @@ class SimpleAgent:
 
         # Context Compaction (DSH-style)
         compaction_config = CompactionConfig(
-            threshold_ratio=0.8,
+            threshold_ratio=0.7,
             retain_ratio=0.16,
             summarization_provider=os.getenv("COMPACTION_PROVIDER", ""),
             summarization_model=os.getenv("COMPACTION_MODEL", ""),

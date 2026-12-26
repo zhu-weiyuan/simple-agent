@@ -147,6 +147,38 @@ class Inbox:
     def __len__(self) -> int:
         return len(self._next_step) + len(self._next_turn)
 
+    def snapshot(self) -> Dict[str, Any]:
+        """Serialize both queues so checkpoint restore keeps pending work."""
+        return {
+            "next_step": [
+                {"content": m.content, "priority": m.priority}
+                for m in self._next_step
+            ],
+            "next_turn": [
+                {"content": m.content, "priority": m.priority}
+                for m in self._next_turn
+            ],
+        }
+
+    def restore(self, data: Optional[Dict[str, Any]]) -> None:
+        self.clear()
+        data = data or {}
+        for key, position in (
+            ("next_step", InboxPosition.NEXT_STEP),
+            ("next_turn", InboxPosition.NEXT_TURN),
+        ):
+            target = self._next_step if position == InboxPosition.NEXT_STEP else self._next_turn
+            for item in data.get(key, []) or []:
+                if isinstance(item, InboxMessage):
+                    target.append(item)
+                    continue
+                if isinstance(item, dict):
+                    content = item.get("content", "")
+                    priority = int(item.get("priority", 0) or 0)
+                else:
+                    content, priority = item, 0
+                target.append(InboxMessage(content=content, position=position, priority=priority))
+
 
 class SessionEventType(str, Enum):
     TURN_START = "turn/start"
@@ -160,6 +192,7 @@ class SessionEventType(str, Enum):
     TOOL_RESULT = "tool/result"
     REQUEST_HEADER = "request/header"
     REQUEST_CONTEXT = "request/context"
+    CONTEXT_SUMMARY = "context/summary"
     SESSION_CHECKPOINT = "session/checkpoint"
 
 
@@ -178,6 +211,8 @@ class Session:
         self._seq = 0
         self._request_header: Optional[Dict[str, Any]] = None
         self._request_context: Optional[Dict[str, Any]] = None
+        self._summary: str = ""
+        self._summary_cut_seq: int = 0
         self._surface_nodes: set = set()
 
     @property
@@ -212,9 +247,28 @@ class Session:
         self._request_context = ctx
         self.append(SessionEventType.REQUEST_CONTEXT.value, ctx)
 
+    @property
+    def summary(self) -> str:
+        return self._summary
+
+    @property
+    def summary_cut_seq(self) -> int:
+        return self._summary_cut_seq
+
+    def set_summary(self, summary: str, cut_seq: int) -> None:
+        """Commit an LLM summary for events up to ``cut_seq``."""
+        self._summary = (summary or "").strip()
+        self._summary_cut_seq = max(0, int(cut_seq))
+        self.append(SessionEventType.CONTEXT_SUMMARY.value, {
+            "summary": self._summary,
+            "cut_seq": self._summary_cut_seq,
+        })
+
     def derive_messages(self) -> List[Dict[str, Any]]:
         messages: List[Dict[str, Any]] = []
         for event in self._events:
+            if event.seq <= self._summary_cut_seq:
+                continue
             etype = event.type
             data = event.data
             if etype in (SessionEventType.USER_MESSAGE.value,
@@ -284,6 +338,8 @@ class Session:
             "events": [{"seq": e.seq, "type": e.type, "data": e.data} for e in self._events],
             "request_header": self._request_header,
             "request_context": self._request_context,
+            "summary": self._summary,
+            "summary_cut_seq": self._summary_cut_seq,
         }
 
     def restore(self, snapshot: Dict[str, Any]) -> None:
@@ -295,6 +351,8 @@ class Session:
         self._seq = max((e.seq for e in self._events), default=0)
         self._request_header = snapshot.get("request_header")
         self._request_context = snapshot.get("request_context")
+        self._summary = str(snapshot.get("summary", "") or "")
+        self._summary_cut_seq = int(snapshot.get("summary_cut_seq", 0) or 0)
         self._surface_nodes = set(e.seq for e in self._events)
 
 
@@ -313,11 +371,13 @@ class AgentLoop:
         max_parallel_tool_calls: int = 10,
         max_tool_calls: int = 10,
         checkpoint_path: Optional[str] = None,
-        context_window: int = 131072,
-        context_target_ratio: float = 0.70,
+        context_window: int = 262144,
+        context_target_ratio: float = 0.90,
+        auto_compact_ratio: float = 0.70,
+        compaction_retain_ratio: float = 0.16,
         reserved_output_tokens: int = 8192,
         context_safety_margin: int = 1024,
-        provider_input_ratio: float = 0.50,
+        provider_input_ratio: float = 0.90,
     ) -> None:
         self._llm_call_fn = llm_call_fn
         self._llm_stream_fn = llm_stream_fn
@@ -333,14 +393,19 @@ class AgentLoop:
         # safety margin: the model server counts template/tool overhead too.
         self._context_window = max(1, int(context_window))
         self._context_target_ratio = min(0.95, max(0.10, float(context_target_ratio)))
+        # Context lifecycle: at 70% run LLM summary compaction; at 90% the
+        # last-mile fitter trims groups as a hard safety fallback.
+        self._auto_compact_ratio = min(0.95, max(0.10, float(auto_compact_ratio)))
+        self._compaction_retain_ratio = min(0.80, max(0.05, float(compaction_retain_ratio)))
         self._reserved_output_tokens = max(0, int(reserved_output_tokens))
         self._context_safety_margin = max(0, int(context_safety_margin))
         # The provider counts chat-template delimiters, tool schemas and output
         # reservation differently from our generic estimator.  Keep a separate,
         # deliberately conservative input cap so one long exploration cannot
         # ever drive a nominal 128K model past its actual server limit.
-        self._provider_input_ratio = min(0.85, max(0.15, float(provider_input_ratio)))
+        self._provider_input_ratio = min(0.95, max(0.15, float(provider_input_ratio)))
         self._last_context_stats: Dict[str, Any] = {}
+        self._compaction_in_progress = False
         self._tool_call_count = 0
         self._step_count = 0
         self._exploration_mode = False
@@ -360,6 +425,7 @@ class AgentLoop:
         # later inside a different asyncio.run() loop (Python 3.11 no longer
         # creates a current loop implicitly).
         self._activity_done: Optional[asyncio.Future] = None
+        self._maintenance_lock = asyncio.Lock()
         self._status_listeners: List[Callable[[AgentStatus], None]] = []
         self._event_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
 
@@ -708,7 +774,6 @@ class AgentLoop:
         system = assembly.get("system", self._system_prompt_base)
 
         while True:
-            messages = self._session.derive_messages()
             schemas = []
 
             if self._tool_registry:
@@ -717,7 +782,17 @@ class AgentLoop:
                 except Exception:
                     schemas = []
 
-            request = await self._build_request(turn, step, system, messages, schemas, signal)
+            # 70%: summarize older history with the model.  If that fails or
+            # the latest envelope is still too large, _prepare_request_messages
+            # trims at the 90% hard budget just before dispatch.
+            if signal:
+                signal.throw_if_aborted()
+            await self._maybe_auto_compact(system, schemas, signal)
+
+            messages = self._session.derive_messages()
+            request = await self._build_request(
+                turn, step, self._system_with_summary(system), messages, schemas, signal
+            )
 
             if signal:
                 signal.throw_if_aborted()
@@ -1084,6 +1159,203 @@ class AgentLoop:
                 break
             shrunk[index] = next_message
         return shrunk
+
+    def _session_message_groups(self) -> List[List[Tuple[int, Dict[str, Any]]]]:
+        """Group live session messages without splitting tool envelopes."""
+        groups: List[List[Tuple[int, Dict[str, Any]]]] = []
+        current: List[Tuple[int, Dict[str, Any]]] = []
+        pending_tool_ids: set[str] = set()
+        cut_seq = self._session.summary_cut_seq
+        message_types = (
+            SessionEventType.USER_MESSAGE.value,
+            SessionEventType.ASSISTANT_MESSAGE.value,
+            SessionEventType.TOOL_RESULT.value,
+        )
+        for event in self._session.events:
+            if event.seq <= cut_seq or event.type not in message_types:
+                continue
+            msg = self._session._normalize_message(event.data.get("message", event.data))
+            role = msg.get("role")
+            if role == "tool":
+                call_id = str(msg.get("tool_call_id") or "")
+                if (current and current[0][1].get("role") == "assistant"
+                        and call_id in pending_tool_ids):
+                    current.append((event.seq, msg))
+                    pending_tool_ids.discard(call_id)
+                continue
+            if current:
+                groups.append(current)
+            current = [(event.seq, msg)]
+            pending_tool_ids = {
+                str(tc.get("id") or "")
+                for tc in (msg.get("tool_calls") or [])
+                if tc.get("id")
+            } if role == "assistant" else set()
+        if current:
+            groups.append(current)
+        if (pending_tool_ids and groups and groups[-1]
+                and groups[-1][0][1].get("role") == "assistant"):
+            groups.pop()
+        return groups
+
+    @staticmethod
+    def _extract_response_text(response: Any) -> str:
+        if isinstance(response, str):
+            return response.strip()
+        if isinstance(response, dict):
+            choices = response.get("choices") or []
+            if choices:
+                msg = choices[0].get("message") or {}
+                return str(msg.get("content") or "").strip()
+            return ""
+        choices = getattr(response, "choices", None) or []
+        if choices:
+            msg = getattr(choices[0], "message", None)
+            return str(getattr(msg, "content", "") or "").strip()
+        return ""
+
+    @staticmethod
+    def _format_compaction_transcript(messages: List[Dict[str, Any]]) -> str:
+        parts: List[str] = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content")
+            text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            if msg.get("tool_calls"):
+                text += "\n[tool_calls] " + json.dumps(
+                    msg.get("tool_calls"), ensure_ascii=False
+                )
+            if msg.get("tool_call_id"):
+                text += f"\n[tool_call_id] {msg.get('tool_call_id')}"
+            parts.append(f"{role}: {text}")
+        return "\n\n".join(parts)
+
+    async def _summarize_with_llm(
+        self, transcript: str, signal: Optional[AbortSignal]
+    ) -> str:
+        system_prompt = (
+            "你是对话压缩器。把给定历史压缩成可无损续跑任务的结构化摘要，"
+            "必须保留：用户目标与约束、已完成步骤、关键文件路径和结论、"
+            "尚未解决的问题、最近工具状态。不要编造，不要输出与摘要无关的话。"
+        )
+        user_prompt = (
+            "请总结下面这段较早的对话历史：\n\n"
+            f"{transcript}\n\n"
+            "用中文输出简洁摘要，保留继续完成任务所需的事实。"
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        if signal:
+            signal.throw_if_aborted()
+        if self._llm_call_fn is not None:
+            loop = asyncio.get_running_loop()
+            response = await loop.run_in_executor(
+                None,
+                lambda: self._invoke_callback(self._llm_call_fn, messages, [], 4096),
+            )
+            text = self._extract_response_text(response)
+        elif self._llm_stream_fn is not None:
+            stream = self._invoke_callback(self._llm_stream_fn, messages, [], 4096)
+            chunks: List[str] = []
+            final = ""
+            if inspect.isawaitable(stream):
+                stream = await stream
+            async for chunk in stream:
+                if signal:
+                    signal.throw_if_aborted()
+                if isinstance(chunk, dict):
+                    if chunk.get("type") == "delta":
+                        chunks.append(str(chunk.get("content") or ""))
+                    elif chunk.get("type") == "final":
+                        final = str(chunk.get("content") or "")
+            text = (final or "".join(chunks)).strip()
+        else:
+            return ""
+        if signal:
+            signal.throw_if_aborted()
+        # Keep the summary usable even if a model wraps it in analysis tags.
+        max_chars = max(2000, int(self._context_window * 0.12))
+        return text[:max_chars].strip()
+
+    async def _maybe_auto_compact(
+        self,
+        system: str,
+        schemas: List[Dict[str, Any]],
+        signal: Optional[AbortSignal],
+    ) -> bool:
+        """At 70% context usage, summarize old groups; 90% trimming is fallback."""
+        if self._compaction_in_progress or not self._session.events:
+            return False
+        messages = self._session.derive_messages()
+        if not messages:
+            return False
+        system_tokens = (
+            self._message_tokens({"role": "system", "content": system})
+            if system else 0
+        )
+        estimated = (
+            system_tokens
+            + self._messages_payload_tokens(messages)
+            + self._estimate_payload_tokens(schemas)
+        )
+        trigger_budget = max(1, int(self._context_window * self._auto_compact_ratio))
+        if estimated <= trigger_budget:
+            return False
+
+        groups = self._session_message_groups()
+        if len(groups) <= 1:
+            return False
+        retain_budget = max(1, int(self._context_window * self._compaction_retain_ratio))
+        kept_groups: List[List[Tuple[int, Dict[str, Any]]]] = []
+        kept_tokens = 0
+        for group in reversed(groups):
+            group_tokens = sum(self._message_tokens(msg) for _, msg in group)
+            if kept_groups and kept_tokens + group_tokens > retain_budget:
+                break
+            kept_groups.append(group)
+            kept_tokens += group_tokens
+        if len(kept_groups) >= len(groups):
+            return False
+
+        old_groups = groups[:len(groups) - len(kept_groups)]
+        cut_seq = old_groups[-1][-1][0]
+        old_messages = [msg for group in old_groups for _, msg in group]
+        transcript = self._format_compaction_transcript(old_messages)
+        # Keep the compaction request comfortably inside the model window.
+        max_chars = max(4000, int(self._context_window * 1.10))
+        if len(transcript) > max_chars:
+            transcript = "[更早内容已截断]\n" + transcript[-max_chars:]
+
+        self._compaction_in_progress = True
+        try:
+            summary = await self._summarize_with_llm(transcript, signal)
+            if not summary:
+                return False
+            self._session.set_summary(summary, cut_seq)
+            self._emit_event("context/compacted", {
+                "mode": "summary",
+                "dropped_messages": len(old_messages),
+                "summary_chars": len(summary),
+                "cut_seq": cut_seq,
+                "target_ratio": self._auto_compact_ratio,
+            })
+            return True
+        except Exception as exc:
+            if signal and signal.aborted:
+                raise
+            logger.warning("DSH auto summary compaction failed, falling back to trim: %s", exc)
+            return False
+        finally:
+            self._compaction_in_progress = False
+
+    def _system_with_summary(self, system: str) -> str:
+        summary = self._session.summary
+        if not summary:
+            return system
+        block = f"<compacted-summary>\n{summary}\n</compacted-summary>"
+        return f"{system}\n\n{block}" if system else block
 
     def _prepare_request_messages(
         self,
@@ -1795,23 +2067,89 @@ class AgentLoop:
         except Exception as e:
             return f"工具执行失败 [{name}]:{type(e).__name__}: {e}"
 
+    def _pending_tool_calls(self) -> List[Dict[str, Any]]:
+        """Return assistant tool_calls that never received a tool result."""
+        calls: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
+        completed: set[str] = set()
+        for event in self._session.events:
+            if event.type == SessionEventType.ASSISTANT_MESSAGE.value:
+                msg = event.data.get("message", {}) or {}
+                for i, tc in enumerate(msg.get("tool_calls") or []):
+                    cid = str(tc.get("id") or f"call_{i}")
+                    if cid in calls:
+                        continue
+                    fn = tc.get("function") or {}
+                    calls[cid] = {
+                        "call_id": cid,
+                        "name": fn.get("name", ""),
+                        "arguments": fn.get("arguments", "{}"),
+                        "turn": event.data.get("turn"),
+                        "step": event.data.get("step"),
+                    }
+                    order.append(cid)
+            elif event.type == SessionEventType.TOOL_RESULT.value:
+                msg = event.data.get("message", {}) or {}
+                cid = str(msg.get("tool_call_id") or "")
+                if cid:
+                    completed.add(cid)
+        return [calls[cid] for cid in order if cid not in completed]
+
+    def _append_recovery_tool_results(self, pending: List[Dict[str, Any]]) -> None:
+        """Close dangling tool-call envelopes after a crash.
+
+        The interrupted call is deliberately not re-executed here: the tool may
+        have side effects, so the model receives an explicit "result unknown"
+        tool message and decides whether retrying is safe.
+        """
+        for item in pending:
+            call_id = str(item.get("call_id") or "")
+            if not call_id:
+                continue
+            name = item.get("name") or "tool"
+            content = (
+                f"Error: tool call '{name}' was interrupted before completion "
+                "(checkpoint recovery). Its result and side effects are unknown; "
+                "do not assume it succeeded. Retry only if it is safe to do so."
+            )
+            self._session.append(SessionEventType.TOOL_RESULT.value, {
+                "turn": item.get("turn"),
+                "step": item.get("step"),
+                "message": {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": content,
+                },
+                "is_error": True,
+                "recovered_from_checkpoint": True,
+            })
+
     def save_checkpoint(self) -> Optional[Dict[str, Any]]:
         if not self._checkpoint_path:
             return None
         try:
             os.makedirs(self._checkpoint_path, exist_ok=True)
+            pending_tool_calls = self._pending_tool_calls()
             checkpoint = {
+                "version": 2,
                 "session": self._session.snapshot(),
                 "phase": {
                     "kind": self._phase.kind.value,
                     "turn": self._phase.turn,
                     "step": self._phase.step,
                 },
+                "inbox": self._inbox.snapshot(),
+                "runtime": {
+                    "tool_call_count": self._tool_call_count,
+                    "step_count": self._step_count,
+                    "exploration_mode": self._exploration_mode,
+                },
+                "pending_tool_calls": pending_tool_calls,
                 "timestamp": time.time(),
             }
             checkpoint_file = os.path.join(
                 self._checkpoint_path,
-                f"agent_{self._session.id}_{int(time.time())}.json"
+                f"agent_{self._session.id}_{int(time.time() * 1000)}.json"
             )
             with open(checkpoint_file, "w", encoding="utf-8") as f:
                 json.dump(checkpoint, f, ensure_ascii=False, indent=2)
@@ -1820,59 +2158,116 @@ class AgentLoop:
             logger.warning("checkpoint save failed: %s", e)
             return None
 
-    def restore_checkpoint(self, checkpoint: Dict[str, Any]) -> bool:
+    def restore_checkpoint(self, checkpoint: Dict[str, Any], auto_resume: bool = True) -> bool:
+        """Restore session, inbox, counters and interrupted tool calls.
+
+        A checkpoint taken during RUNNING has no live driver after a restart.
+        Restore therefore:
+        1. restores session events, both Inbox queues and runtime counters;
+        2. appends an explicit result-unknown TOOL_RESULT for each dangling
+           tool_call (never blindly re-executes side-effecting tools);
+        3. normalizes the phase back to IDLE and queues a recovery directive;
+        4. if called inside a running event loop and ``auto_resume`` is true,
+           wakes the driver so the interrupted turn continues.
+        """
         try:
             self._session.restore(checkpoint["session"])
-            phase_data = checkpoint.get("phase", {})
+            self._inbox.restore(checkpoint.get("inbox"))
+            runtime = checkpoint.get("runtime", {}) or {}
+            self._tool_call_count = int(runtime.get("tool_call_count", 0) or 0)
+            self._step_count = int(runtime.get("step_count", 0) or 0)
+            self._exploration_mode = bool(runtime.get("exploration_mode", False))
+
+            pending = self._pending_tool_calls()
+            seen = {str(item.get("call_id") or "") for item in pending}
+            for item in checkpoint.get("pending_tool_calls", []) or []:
+                cid = str(item.get("call_id") or "")
+                if cid and cid not in seen:
+                    pending.append(item)
+                    seen.add(cid)
+            self._append_recovery_tool_results(pending)
+
+            phase_data = checkpoint.get("phase", {}) or {}
+            saved_kind = str(phase_data.get("kind", PhaseKind.IDLE.value))
             self._phase = Phase(
-                kind=PhaseKind(phase_data.get("kind", PhaseKind.IDLE.value)),
-                turn=phase_data.get("turn", 0),
-                step=phase_data.get("step", 0),
+                kind=PhaseKind.IDLE,
+                turn=int(phase_data.get("turn", 0) or 0),
+                step=int(phase_data.get("step", 0) or 0),
             )
+
+            if saved_kind == PhaseKind.RUNNING.value:
+                self._inbox.splice(
+                    InboxPosition.NEXT_TURN, 0, 0,
+                    [InboxMessage(
+                        content=(
+                            "[系统指令] 会话已从检查点恢复。中断时未完成的工具调用"
+                            "已标记为结果未知，请不要假设其成功；基于现有上下文"
+                            "继续完成用户任务，必要时重试被中断的工具调用。"
+                        ),
+                        position=InboxPosition.NEXT_TURN,
+                    )],
+                )
+                if auto_resume:
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        pass
+                    else:
+                        self._wake_driver()
             return True
         except Exception as e:
             logger.warning("checkpoint restore failed: %s", e)
             return False
 
+    async def resume_from_checkpoint(self) -> None:
+        """Drive any work restored from a checkpoint (sync restore cannot)."""
+        if self._phase.kind == PhaseKind.IDLE and self._inbox.has_pending:
+            self._wake_driver()
+        await self.when_idle()
+
     async def run_maintenance(self, job: Callable[[AbortSignal], Awaitable[Any]]) -> Any:
         """Run an exclusive maintenance job with DSH wake/replay semantics.
 
-        Maintenance is only entered from IDLE, never preempts RUNNING.  The
-        activity future lets ``when_idle()`` wait for the job, and messages
-        arriving during maintenance latch ``wake_requested`` so the driver
-        opens a new turn as soon as maintenance releases the phase.
+        Maintenance never preempts RUNNING.  If the agent is busy, this call
+        waits for the active turn to finish and then takes the phase; a lock
+        serializes concurrent maintenance requests.  Messages arriving while
+        waiting or during maintenance stay in the Inbox, latch
+        ``wake_requested`` once the phase is MAINTENANCE, and resume as soon as
+        maintenance releases back to IDLE.
         """
-        if self._phase.kind != PhaseKind.IDLE:
-            raise RuntimeError("agent already has active work")
-
-        loop = asyncio.get_running_loop()
-        done: asyncio.Future = loop.create_future()
-        maintenance = Phase(
-            kind=PhaseKind.MAINTENANCE,
-            abort=AbortController(),
-            turn=self._phase.turn,
-            step=0,
-            wake_requested=False,
-        )
-        self._set_phase(maintenance)
-        self._activity_done = done
-        signal = maintenance.abort.signal
-
-        try:
-            result = job(signal)
-            if inspect.isawaitable(result):
-                result = await result
-            return result
-        finally:
-            self._set_phase(Phase(
-                kind=PhaseKind.IDLE,
-                turn=maintenance.turn,
+        async with self._maintenance_lock:
+            while self._phase.kind != PhaseKind.IDLE:
+                await self.when_idle()
+            # No await between the IDLE check and phase swap: acquisition is
+            # atomic in the event loop, so a new followup cannot slip in.
+            loop = asyncio.get_running_loop()
+            done: asyncio.Future = loop.create_future()
+            maintenance = Phase(
+                kind=PhaseKind.MAINTENANCE,
+                abort=AbortController(),
+                turn=self._phase.turn,
                 step=0,
-            ))
-            if maintenance.wake_requested and self._inbox.has_pending:
-                self._wake_driver()
-            if not done.done():
-                done.set_result(None)
+                wake_requested=False,
+            )
+            self._set_phase(maintenance)
+            self._activity_done = done
+            signal = maintenance.abort.signal
+
+            try:
+                result = job(signal)
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+            finally:
+                self._set_phase(Phase(
+                    kind=PhaseKind.IDLE,
+                    turn=maintenance.turn,
+                    step=0,
+                ))
+                if maintenance.wake_requested and self._inbox.has_pending:
+                    self._wake_driver()
+                if not done.done():
+                    done.set_result(None)
 
     def run(self, user_input: str) -> str:
         loop = asyncio.new_event_loop()
@@ -1942,18 +2337,26 @@ class AgentLoopBuilder:
         self._max_parallel_tool_calls: int = 10
         self._max_tool_calls: int = 10
         self._checkpoint_path: Optional[str] = None
-        self._context_window: int = 131072
-        self._context_target_ratio: float = 0.70
+        self._context_window: int = 262144
+        self._context_target_ratio: float = 0.90
+        self._auto_compact_ratio: float = 0.70
+        self._compaction_retain_ratio: float = 0.16
         self._reserved_output_tokens: int = 8192
         self._context_safety_margin: int = 1024
-        self._provider_input_ratio: float = 0.50
+        self._provider_input_ratio: float = 0.90
 
-    def context_budget(self, context_window: int, target_ratio: float = 0.70,
-                       reserved_output_tokens: int = 8192, safety_margin: int = 1024,
-                       provider_input_ratio: float = 0.50
+    def context_budget(self, context_window: int = 262144,
+                       target_ratio: float = 0.90,
+                       reserved_output_tokens: int = 8192,
+                       safety_margin: int = 1024,
+                       provider_input_ratio: float = 0.90,
+                       auto_compact_ratio: float = 0.70,
+                       compaction_retain_ratio: float = 0.16,
                        ) -> "AgentLoopBuilder":
         self._context_window = context_window
         self._context_target_ratio = target_ratio
+        self._auto_compact_ratio = auto_compact_ratio
+        self._compaction_retain_ratio = compaction_retain_ratio
         self._reserved_output_tokens = reserved_output_tokens
         self._context_safety_margin = safety_margin
         self._provider_input_ratio = provider_input_ratio
@@ -1998,6 +2401,8 @@ class AgentLoopBuilder:
             checkpoint_path=self._checkpoint_path,
             context_window=self._context_window,
             context_target_ratio=self._context_target_ratio,
+            auto_compact_ratio=self._auto_compact_ratio,
+            compaction_retain_ratio=self._compaction_retain_ratio,
             reserved_output_tokens=self._reserved_output_tokens,
             context_safety_margin=self._context_safety_margin,
             provider_input_ratio=self._provider_input_ratio,
@@ -2012,11 +2417,13 @@ def create_agent_loop(
     max_parallel_tool_calls: int = 10,
     max_tool_calls: int = 10,
     checkpoint_path: Optional[str] = None,
-    context_window: int = 131072,
-    context_target_ratio: float = 0.70,
+    context_window: int = 262144,
+    context_target_ratio: float = 0.90,
+    auto_compact_ratio: float = 0.70,
+    compaction_retain_ratio: float = 0.16,
     reserved_output_tokens: int = 8192,
     context_safety_margin: int = 1024,
-    provider_input_ratio: float = 0.50,
+    provider_input_ratio: float = 0.90,
 ) -> AgentLoop:
     return AgentLoop(
         llm_call_fn=llm_call_fn,
@@ -2028,6 +2435,8 @@ def create_agent_loop(
         checkpoint_path=checkpoint_path,
         context_window=context_window,
         context_target_ratio=context_target_ratio,
+        auto_compact_ratio=auto_compact_ratio,
+        compaction_retain_ratio=compaction_retain_ratio,
         reserved_output_tokens=reserved_output_tokens,
         context_safety_margin=context_safety_margin,
         provider_input_ratio=provider_input_ratio,

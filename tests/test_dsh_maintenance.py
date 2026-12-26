@@ -28,7 +28,7 @@ def _make_loop(llm):
     )
 
 
-def test_run_maintenance_is_idle_only():
+def test_run_maintenance_waits_for_running_turn():
     async def scenario():
         started = threading.Event()
         release = threading.Event()
@@ -47,22 +47,31 @@ def test_run_maintenance_is_idle_only():
         assert started.is_set(), "driver did not enter LLM call"
         assert agent.phase.kind == PhaseKind.RUNNING
 
-        try:
-            try:
-                await agent.run_maintenance(lambda signal: None)
-            except RuntimeError as exc:
-                assert "active work" in str(exc)
-            else:
-                raise AssertionError("maintenance must not preempt RUNNING")
-        finally:
-            release.set()
-            await agent.when_idle()
+        maintenance_entered = []
 
         async def job(signal):
             assert agent.phase.kind == PhaseKind.MAINTENANCE
+            maintenance_entered.append(True)
+            return "waited-done"
+
+        try:
+            maintenance_task = asyncio.create_task(agent.run_maintenance(job))
+            await asyncio.sleep(0.05)
+            assert agent.phase.kind == PhaseKind.RUNNING
+            assert not maintenance_task.done(), "maintenance must wait, not preempt or raise"
+            assert maintenance_entered == []
+        finally:
+            release.set()
+        assert await asyncio.wait_for(maintenance_task, timeout=2) == "waited-done"
+        assert maintenance_entered == [True]
+        assert agent.phase.kind == PhaseKind.IDLE
+        await agent.when_idle()
+
+        async def job2(signal):
+            assert agent.phase.kind == PhaseKind.MAINTENANCE
             return "done"
 
-        assert await agent.run_maintenance(job) == "done"
+        assert await agent.run_maintenance(job2) == "done"
         assert agent.phase.kind == PhaseKind.IDLE
 
     asyncio.run(scenario())

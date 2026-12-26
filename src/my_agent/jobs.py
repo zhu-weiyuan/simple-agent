@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import uuid
+import psutil
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, TextIO
 
@@ -92,19 +93,18 @@ class JobManager:
 
     @staticmethod
     def _is_process_alive(pid: Any) -> bool:
-        """Return whether a supervisor PID is still alive without signalling it."""
+        """Return whether a supervisor PID is still alive without signalling it.
+
+        Never use ``os.kill(pid, 0)`` here: on Windows ``0`` equals ``CTRL_C_EVENT``,
+        so CPython routes it to ``GenerateConsoleCtrlEvent(0, pid)`` and delivers a
+        real Ctrl+C to our own console process group instead of checking liveness.
+        """
         try:
             value = int(pid)
             if value <= 0:
                 return False
-            os.kill(value, 0)
-            return True
-        except (TypeError, ValueError, ProcessLookupError):
-            return False
-        except PermissionError:
-            # A process exists but belongs to another account.
-            return True
-        except OSError:
+            return bool(psutil.pid_exists(value))
+        except (TypeError, ValueError, psutil.Error):
             return False
 
     def _mark_interrupted(self) -> None:

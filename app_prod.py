@@ -743,7 +743,7 @@ engine = QueryEngine(
     router=model_router,
     gateway=model_gateway,
     budget_policy=BUDGET_POLICY,
-    context_window=int(os.environ.get("CONTEXT_WINDOW", "131072")),
+    context_window=int(os.environ.get("CONTEXT_WINDOW", "262144")),
     # Reserve output headroom explicitly in production.  The upstream server
     # applies max_tokens against its context window, so a 512-token default can
     # still produce a rejected 128K request during long workspace exploration.
@@ -754,7 +754,7 @@ engine = QueryEngine(
 
 # Context Compaction (DSH-style)
 compaction_config = CompactionConfig(
-    threshold_ratio=0.8,
+    threshold_ratio=0.7,
     retain_ratio=0.16,
     summarization_provider=os.getenv("COMPACTION_PROVIDER", ""),
     summarization_model=os.getenv("COMPACTION_MODEL", ""),
@@ -1128,6 +1128,16 @@ class ChatRequest(BaseModel):
     max_tokens_budget: int = 0
     # Optional server-enforced JSON Schema contract for non-streaming responses.
     response_schema: Optional[Dict[str, Any]] = None
+
+
+class SteerRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    session_id: str = Field(min_length=1)
+    mode: str = Field(default="next_turn")
+
+
+class CancelRequest(BaseModel):
+    session_id: str = Field(default="")
 
 
 class LoginRequest(BaseModel):
@@ -1649,6 +1659,8 @@ async def chat(request: Request, req: ChatRequest):
                             logger.info("client disconnected; cancelling stream")
                             await agen.aclose()
                             break
+                        if isinstance(frame, dict) and "session_id" not in frame:
+                            frame = {**frame, "session_id": session_id}
                         chunk = f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"
                         chunks.append(chunk)
                         yield chunk
@@ -1825,6 +1837,42 @@ async def chat(request: Request, req: ChatRequest):
         if idem_claimed:
             release_idempotency()
         raise
+
+
+@app.post("/api/cancel")
+@auth_required
+async def cancel_message(request: Request, req: CancelRequest):
+    """Cancel the active turn for a session."""
+    user_id = (getattr(request.state, "user_id", None)
+               or auth_mod.ANONYMOUS_USER_ID)
+    if req.session_id:
+        info = await asyncio.to_thread(_sqlite_store.get_session_info, req.session_id)
+        owner = (info or {}).get("user_id")
+        if owner and owner != "anonymous" and owner != user_id:
+            raise HTTPException(403, "session does not belong to current user")
+    accepted = engine.cancel_active_message(req.session_id)
+    return {"ok": accepted, "session_id": req.session_id}
+
+
+@app.post("/api/steer")
+@auth_required
+async def steer_message(request: Request, req: SteerRequest):
+    """Queue a message into an active turn (next_turn or next_step)."""
+    message = _sanitize_message(req.message)
+    if not message.strip():
+        raise HTTPException(400, "Empty message")
+    if req.mode not in {"next_turn", "next_step"}:
+        raise HTTPException(400, "mode must be next_turn or next_step")
+    user_id = (getattr(request.state, "user_id", None)
+               or auth_mod.ANONYMOUS_USER_ID)
+    info = await asyncio.to_thread(_sqlite_store.get_session_info, req.session_id)
+    owner = (info or {}).get("user_id")
+    if owner and owner != "anonymous" and owner != user_id:
+        raise HTTPException(403, "session does not belong to current user")
+    accepted = engine.enqueue_active_message(req.session_id, message, req.mode)
+    if not accepted:
+        raise HTTPException(409, "no active turn for this session")
+    return {"ok": True, "session_id": req.session_id, "mode": req.mode}
 
 
 async def _check_redis(redis_url: str) -> Dict[str, Any]:
@@ -2467,8 +2515,13 @@ async def security_scan(req: SecurityRequest):
 
 @app.post("/api/sentiment")
 async def sentiment(req: SentimentRequest):
-    if sentiment_analyze is None:
-        raise HTTPException(501, "sentiment module not available")
+    # 简单客服场景默认关闭情绪识别；确需启用时显式设置
+    # SIMPLE_AGENT_ENABLE_SENTIMENT=1，避免前端/外部请求无意间触发。
+    enabled = os.getenv("SIMPLE_AGENT_ENABLE_SENTIMENT", "0").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if not enabled or sentiment_analyze is None:
+        raise HTTPException(404, "sentiment analysis disabled")
     if not req.text.strip():
         raise HTTPException(400, "Empty text")
     return sentiment_analyze(req.text, session_id=req.session_id)
@@ -2493,6 +2546,32 @@ async def agent_card():
                          "session_isolation", "cost_tracking"],
         "tools": list(tool_registry.tools.keys()),
         "supported_protocols": ["http", "sse", "a2a"],
+    }
+
+
+@app.post("/api/voice/transcribe")
+@auth_required
+async def voice_transcribe(request: Request, sample_rate: int = 16000):
+    """Transcribe mono PCM16 audio captured via Web Audio into text.
+
+    Uses server-side SiliconFlow SenseVoiceSmall ASR instead of Chrome's Web
+    Speech API (which depends on unreachable Google servers). Never returns
+    fabricated transcripts on failure.
+    """
+    from my_agent import asr as voice_asr
+
+    body = await request.body()
+    if len(body) > voice_asr.MAX_PCM_BYTES * 2:
+        raise HTTPException(status_code=413, detail="音频数据过大，单次请控制在 60 秒内")
+    try:
+        result = await voice_asr.transcribe_pcm16(body, sample_rate=sample_rate)
+    except voice_asr.VoiceASRError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "text": result["text"],
+        "duration_ms": result["duration_ms"],
+        "provider": result["provider"],
     }
 
 

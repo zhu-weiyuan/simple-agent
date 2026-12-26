@@ -205,3 +205,28 @@ def test_job_output_is_bounded_but_pipe_is_still_drained (tmp_path: Path):
     assert output["output_truncated"] is True
     assert output["output_bytes"] == row["output_bytes"]
     assert output["finish_reason"] == "completed"
+
+
+def test_mark_interrupted_probes_owner_without_sending_sigint(tmp_path: Path, monkeypatch):
+    """Regression: liveness probe must never signal the supervising process."""
+    manager = JobManager(tmp_path / "jobs")
+    job = manager.submit_process(
+        [sys.executable, "-c", "import time; time.sleep(1)"],
+        tmp_path,
+        session_id="s-alive",
+        tool_name="test",
+        timeout_seconds=10,
+    )
+    def _forbid_kill(pid, sig):
+        raise AssertionError(f"liveness probe must not call os.kill({pid}, {sig})")
+
+    monkeypatch.setattr(os, "kill", _forbid_kill)
+    try:
+        observer = JobManager(tmp_path / "jobs")
+        row = observer.get(job["job_id"], "s-alive")
+        assert row is not None
+        assert row["status"] in {"queued", "running"}
+        assert JobManager._is_process_alive(os.getpid()) is True
+    finally:
+        monkeypatch.undo()
+        manager.cancel(job["job_id"], "s-alive")

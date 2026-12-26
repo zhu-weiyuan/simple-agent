@@ -579,7 +579,7 @@ class QueryEngine:
         gateway: Optional[Any] = None,
         budget_policy: Any = BudgetPolicy.DEGRADE,
         reserved_output_tokens: int = 512,
-        context_window: int = 131072,
+        context_window: int = 262144,
         tool_concurrency: int = DEFAULT_TOOL_CONCURRENCY,
         tool_timeout_seconds: float = DEFAULT_TOOL_TIMEOUT_SECONDS,
         tool_max_retries: int = DEFAULT_TOOL_MAX_RETRIES,
@@ -605,14 +605,19 @@ class QueryEngine:
         self.context_window = context_window
         # DSH uses these same last-mile budget knobs before provider dispatch.
         self.context_target_ratio = min(0.95, max(0.10, float(
-            os.environ.get("CONTEXT_TARGET_RATIO", "0.70"))))
+            os.environ.get("CONTEXT_TARGET_RATIO", "0.90"))))
         self.context_safety_margin = max(0, int(
             os.environ.get("CONTEXT_SAFETY_MARGIN_TOKENS", "1024")))
         # Provider-side token accounting includes the chat template and tool
         # schema serialization.  This independent cap protects long DSH runs
         # even when a generic token estimator is imperfect.
-        self.provider_input_ratio = min(0.85, max(0.15, float(
-            os.environ.get("CONTEXT_PROVIDER_INPUT_RATIO", "0.50"))))
+        self.provider_input_ratio = min(0.95, max(0.15, float(
+            os.environ.get("CONTEXT_PROVIDER_INPUT_RATIO", "0.90"))))
+        # 70% triggers LLM summary compaction; 90% is the hard trim fallback.
+        self.auto_compact_ratio = min(0.95, max(0.10, float(
+            os.environ.get("CONTEXT_AUTO_COMPACT_RATIO", "0.70"))))
+        self.compaction_retain_ratio = min(0.80, max(0.05, float(
+            os.environ.get("CONTEXT_COMPACTION_RETAIN_RATIO", "0.16"))))
         self.tool_concurrency = max(1, tool_concurrency)
         self.tool_timeout_seconds = max(0.01, float(tool_timeout_seconds))
         self.tool_max_retries = max(0, int(tool_max_retries))
@@ -649,6 +654,9 @@ class QueryEngine:
 
         # DSH 状态机集成 (SimpleAgentLoop)
         self._simple_agent_loop: Optional["SimpleAgentLoop"] = None
+        # Active request-local DSH loops keyed by session id while their
+        # streaming request is alive, used by /api/steer.
+        self._active_dsh_loops: Dict[str, Any] = {}
 
         # 真实 usage 回写扣减预算: 注册在 LLM_END 上, 排在成本记账 hook 之后
         # (HookRegistry 同优先级保持注册顺序), 即"记账后 reconcile"。
@@ -735,8 +743,8 @@ class QueryEngine:
         if not compactor:
             return None
         try:
-            raw_ratio = os.environ.get("DSH_COMPACTION_TRIGGER_RATIO", "0.45")
-            trigger_ratio = min(0.80, max(0.10, float(raw_ratio)))
+            raw_ratio = os.environ.get("DSH_COMPACTION_TRIGGER_RATIO", "0.70")
+            trigger_ratio = min(0.95, max(0.10, float(raw_ratio)))
             result = compactor.maybe_compact(session, threshold_ratio=trigger_ratio)
             if result:
                 self.hooks.fire(HookPoint.SESSION_COMPACT)
@@ -750,6 +758,32 @@ class QueryEngine:
             logger.warning("DSH preflight compaction failed; continuing with last-mile fitting: %s", exc)
             return None
 
+    def cancel_active_message(self, session_id: str) -> bool:
+        """Cancel the active DSH run for ``session_id`` if one exists."""
+        key = str(session_id or "")
+        loop = self._active_dsh_loops.get(key)
+        if loop is None:
+            return False
+        loop.cancel()
+        return True
+
+    def enqueue_active_message(self, session_id: str, message: str,
+                               mode: str = "next_turn") -> bool:
+        """Enqueue a message into an active DSH run for ``session_id``.
+
+        ``next_turn`` waits for the current turn to finish; ``next_step`` is a
+        true running-state steer consumed after the current Step.
+        """
+        key = str(session_id or "")
+        loop = self._active_dsh_loops.get(key)
+        if loop is None:
+            return False
+        if mode == "next_step":
+            loop.steer(message)
+        else:
+            loop.enqueue_followup(message)
+        return True
+
     async def arun_with_dsh(self, query: str, session: Optional[SessionState] = None,
                             ctx: Optional[QueryContext] = None,
                             max_tool_calls: int = 200, session_id: str = "",
@@ -758,14 +792,21 @@ class QueryEngine:
         sess = session or self.session
         self._compact_for_dsh_if_needed(sess)
         loop = self._ensure_simple_agent_loop(sess, max_tool_calls)
-        
+
+        key = str(session_id or "")
+        if key:
+            self._active_dsh_loops[key] = loop
         if session_id:
             loop.set_session_id(session_id)
         if llm_idle_timeout is not None:
             loop.set_llm_idle_timeout(llm_idle_timeout)
-        
-        result = await loop.arun(query)
-        
+
+        try:
+            result = await loop.arun(query)
+        finally:
+            if key and self._active_dsh_loops.get(key) is loop:
+                self._active_dsh_loops.pop(key, None)
+
         return {
             "content": result.content,
             "stop_reason": result.stop_reason,
@@ -787,7 +828,10 @@ class QueryEngine:
         sess = session or self.session
         compacted = self._compact_for_dsh_if_needed(sess)
         loop = self._ensure_simple_agent_loop(sess, max_tool_calls)
-        
+
+        key = str(session_id or "")
+        if key:
+            self._active_dsh_loops[key] = loop
         if compacted:
             yield {
                 "progress": "context:compacted",
@@ -801,9 +845,13 @@ class QueryEngine:
             loop.set_session_id(session_id)
         if llm_idle_timeout is not None:
             loop.set_llm_idle_timeout(llm_idle_timeout)
-        
-        async for chunk in loop.arun_stream(query):
-            yield chunk
+
+        try:
+            async for chunk in loop.arun_stream(query):
+                yield chunk
+        finally:
+            if key and self._active_dsh_loops.get(key) is loop:
+                self._active_dsh_loops.pop(key, None)
 
     # ── model routing ────────────────────────────────────────
 
