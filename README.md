@@ -151,10 +151,10 @@ CI（`.github/workflows/ci.yml`）在 Python 3.11 / 3.12 矩阵上执行：
 2. `ruff check .`
 3. `coverage run -m pytest` + 覆盖率门槛 `--fail-under=75`
 
-最近一次本地完整门禁结果（提交 `32d1bf8`）：
+远端 GitHub Actions CI 实测（提交 `975b7a8`，run [51913297699](https://github.com/zhu-weiyuan/simple-agent/actions/runs/51913297699)）：
 
-- 后端 pytest：**766 passed, 1 skipped**；总覆盖率 **83%**（高于 75% 门禁线）
-- 前端 Node 原生测试：**14 / 14 通过**
+- Python 3.11 / 3.12 双矩阵均 `success`：后端 pytest **766 passed, 1 skipped**，总覆盖率 **83%**（高于 75% 门禁线），`ruff check .` 0 告警
+- 前端 Node 原生测试（本地）：**14 / 14 通过**
 
 本地复跑：
 
