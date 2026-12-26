@@ -220,7 +220,7 @@ def test_mark_interrupted_probes_owner_without_sending_sigint(tmp_path: Path, mo
     def _forbid_kill(pid, sig):
         raise AssertionError(f"liveness probe must not call os.kill({pid}, {sig})")
 
-    monkeypatch.setattr(os, "kill", _forbid_kill)
+    monkeypatch.setattr(os, "kill", _forbid_kill if os.name == "nt" else os.kill)
     try:
         observer = JobManager(tmp_path / "jobs")
         row = observer.get(job["job_id"], "s-alive")
