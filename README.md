@@ -5,6 +5,23 @@
 [![CI Pipeline](https://github.com/zhu-weiyuan/simple-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/zhu-weiyuan/simple-agent/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 
+一个从零实现的轻量 Agent 运行时与 FastAPI 服务：交付物包含核心库（`src/my_agent/`，89 个 Python 文件）、FastAPI 服务（`app_prod.py`）、Web 工作台（`web/`）、评测脚本（`evals/`）与文档体系（`docs/`）。设计上参考了 strands-agents、Google A2A、LangGraph 与 AgentScope 的部分运行时理念。
+
+## 架构总览与核心模块
+
+| 模块 | 代码入口 | 职责 |
+|---|---|---|
+| Agent Runtime | `src/my_agent/agent.py` | Agent 主类、工具调用与运行入口 |
+| QueryEngine | `src/my_agent/core/engine.py` | 异步对话主循环、工具护栏、上下文组装与 Token 预算控制 |
+| Tool System | `src/my_agent/tools/`、`mcp_client.py` | 声明式工具注册与参数校验、内置工具、MCP 外部工具扩展 |
+| Memory | `src/my_agent/memory/` | 记忆存储与检索 |
+| Enhanced Pipeline | `src/my_agent/enhanced/` | 增强处理流水线、查询路由、引用与幻觉检测模块 |
+| A2A 协议 | `src/my_agent/a2a.py`、`a2a_hub.py` | Agent-to-Agent 任务状态机、SQLite 持久化、指纹幂等与 HTTP 路由 |
+| Graph 编排 | `src/my_agent/graph/` | 状态图、条件分支、循环与检查点编排 |
+| Security | `src/my_agent/security/` | PII 脱敏、Prompt 注入防护与权限策略 |
+| DSH 状态机 | `src/my_agent/dsh_state_machine.py` | 持久化任务状态、检查点与维护态任务 |
+| 韧性 / 幂等 | `resilience.py`、`idempotency.py` | 超时/重试/熔断、Redis/SQLite 幂等与预算观测 |
+
 ## 核心能力（均已落地）
 
 ### 1. 对话、流式与交互控制
@@ -126,6 +143,9 @@ docker compose up -d --build
 | `/api/jobs/{job_id}/output` | GET | 读取任务输出 |
 | `/api/artifacts/{artifact_id}` | GET | 任务产物元信息（`/content` 读内容） |
 | `/api/tools` | GET | 当前注册工具清单 |
+| `/a2a/messages` | POST | 提交 A2A 任务消息（支持幂等 `task_id`） |
+| `/a2a/tasks`、`/a2a/tasks/{task_id}` | GET | 查询 A2A 任务列表与单个任务状态 |
+| `/a2a/tasks/{task_id}/cancel` | POST | 协作式取消指定 A2A 任务 |
 | `/api/metrics` | GET | Prometheus 指标 |
 | `/healthz`、`/api/ready`、`/api/health` | GET | 存活、就绪与综合健康检查 |
 
@@ -142,6 +162,21 @@ curl -N http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
   -d '{"message":"列出当前目录文件","stream":true}'
 ```
+
+## 文档导航
+
+以下链接均已确认在仓库中存在（根目录 README 相对路径从仓库根解析）：
+
+| 文档 | 说明 | 路径 |
+|---|---|---|
+| 学习指南 | 理解 Agent 运行时与模块设计 | [docs/LEARNING_GUIDE.md](docs/LEARNING_GUIDE.md) |
+| 评测指南 | 运行离线 / 在线评测集 | [docs/EVALUATION_GUIDE.md](docs/EVALUATION_GUIDE.md) |
+| 运维手册 | 部署与运行维护 | [docs/operations/README.md](docs/operations/README.md) |
+| 源码地图 | 模块级代码导读 | [src/my_agent/README.md](src/my_agent/README.md) |
+| 架构设计文档 | 架构、路由预算与框架问答 | [docs/architecture/](docs/architecture/) |
+| 工作流说明 | CI 工作流配置说明（另见 [ci.yml](.github/workflows/ci.yml)） | [.github/workflows/README.md](.github/workflows/README.md) |
+
+评测脚本入口（需配置好模型服务后按需运行）：`python evals/run_eval.py`（离线）、`python evals/run_live_eval.py`（在线）。
 
 ## 测试与 CI
 
@@ -204,3 +239,16 @@ simple-agent/
 - **用户手改文件的乐观锁保护（B2）**：文件写入前校验外部修改并保留用户改动，原型用户改动保留率 0% → 100%。
 - **LLM 调用录制回放与断线补发（B3 / A6）**：回放测试提速约 27 倍且工具序列 100% 一致；断线重连补发在原型中做到零丢失、零重复。
 - **并行工具调用的适用边界**：实验表明 I/O 工具并行需配合线程卸载（`asyncio.to_thread` 原型把 150ms I/O 的并发耗时从 606ms 降到 155ms）；而“写工具结果硬门控”（B1）与“每次工具调用内联 ruff”（B4）原型实测分别出现准确率零提升但 prompt tokens +36.2%、以及 0/8 捕获且 tokens +24.4%，因此不作为默认强开方向。
+
+## 开发与贡献
+
+1. Fork → Clone → `pip install -e ".[dev]"`（或 `uv sync --frozen --extra dev`）。
+2. 可选启用本地 pre-commit：`.pre-commit-config.yaml` 已配置 `ruff`、`ruff-format` 及 trailing-whitespace / check-yaml / check-added-large-files 等基础检查钩子（未配置 mypy 钩子）。
+3. 提交前确保 `ruff check .` 与 `pytest` 全绿；PR 按仓库模板说明动机、测试与回滚方式，等待 CI 矩阵（3.11 / 3.12）绿灯。
+
+## 致谢（设计参考）
+
+- [strands-agents](https://github.com/strands-agents) — Agent 运行时与工具抽象思路参考
+- [A2A Protocol](https://github.com/google/A2A) — Agent 间互操作协议参考
+- [LangGraph](https://github.com/langchain-ai/langgraph) — 状态图与检查点编排思路参考
+- [AgentScope](https://github.com/modelscope/agentscope) — 多 Agent 运行时模式参考
